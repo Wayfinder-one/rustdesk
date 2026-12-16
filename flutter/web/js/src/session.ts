@@ -1177,10 +1177,37 @@ export class RustDeskSession {
         }
       }
       this.emit('msgbox', this.loginErrorMsgbox(error));
-      if (error === 'No Password Access') this.state = 'waiting_approval';
+      if (error === 'No Password Access') {
+        this.state = 'waiting_approval';
+      } else if (!this.isInteractiveLoginError(error)) {
+        // The peer closes the connection after terminal login errors such as
+        // "Someone turns on privacy mode, exit". Mark the session failed first
+        // so the following transport close does not replace the actionable
+        // Login Error with a generic "Connection closed".
+        this.state = 'error';
+        this.closeTransports();
+      }
       return;
     }
     if (response.peer_info) this.handlePeerInfo(response.peer_info);
+  }
+
+  private isInteractiveLoginError(error: string): boolean {
+    return [
+      'Empty Password',
+      'Wrong Password',
+      'Wrong 2FA Code',
+      '2FA Required',
+      'No Password Access',
+      'Wayland login screen is not supported',
+      'Desktop session not ready',
+      'Desktop xsession failed',
+      'Desktop session another user login',
+      'Desktop xorg not found',
+      'Desktop none',
+      'Desktop session not ready, password empty',
+      'Desktop session not ready, password wrong',
+    ].includes(error);
   }
 
   private loginErrorMsgbox(error: string): Record<string, unknown> {

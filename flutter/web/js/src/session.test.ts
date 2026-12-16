@@ -597,3 +597,42 @@ test('newer peers that omit terminal support report a capability error', async (
   });
   expect(fixture.session.state).toBe('closed');
 });
+
+
+test('terminal peer login errors stay visible instead of becoming Connection closed', async () => {
+  const fixture = await createFixture();
+  const connected = await connect(fixture, {
+    kind: 'desktop',
+    password: 'pw',
+    loginMethod: '',
+  });
+  await peerSend(connected, { hash: { salt: 'salt', challenge: 'challenge' } });
+  await connected.reader.next();
+  await peerSend(connected, {
+    login_response: { error: 'Someone turns on privacy mode, exit' },
+  });
+  connected.relay.onClose?.();
+  await waitUntil(() =>
+    fixture.events.some(
+      (event) =>
+        event.name === 'msgbox' &&
+        event.type === 'error' &&
+        event.text === 'Someone turns on privacy mode, exit'
+    )
+  );
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(fixture.session.state).toBe('error');
+  const errors = fixture.events.filter(
+    (event) => event.name === 'msgbox' && event.type === 'error'
+  );
+  expect(errors).toHaveLength(1);
+  expect(errors[0]).toMatchObject({
+    title: 'Login Error',
+    text: 'Someone turns on privacy mode, exit',
+  });
+  expect(
+    fixture.events.some(
+      (event) => event.name === 'msgbox' && event.text === 'Connection closed'
+    )
+  ).toBe(false);
+});
