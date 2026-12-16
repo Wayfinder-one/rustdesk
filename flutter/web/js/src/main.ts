@@ -1,14 +1,13 @@
 import { ConfigStore } from './config';
 import { DartEventDispatcher, installBridge } from './bridge';
 import { WebRuntime } from './runtime';
+import { RustDeskSession } from './session';
 
 const store = new ConfigStore(window.localStorage, window.sessionStorage);
 const dispatcher = new DartEventDispatcher();
 const runtime = new WebRuntime(
   store,
-  () => {
-    throw new Error('Web session core is not available');
-  },
+  () => new RustDeskSession({ store, events: dispatcher }),
   dispatcher
 );
 
@@ -23,6 +22,13 @@ window.addEventListener('beforeunload', () => {
     runtime.set('session_close');
   } catch (_) {
     // There may be no active session when the home page is closed.
+  }
+});
+window.addEventListener('pagehide', () => {
+  try {
+    runtime.set('session_close');
+  } catch (_) {
+    // There may be no active session.
   }
 });
 

@@ -115,7 +115,7 @@ export class WebRuntime {
     }
     if (name === 'option:session') return this.getSessionOption(arg);
     if (name === 'option:toggle') {
-      const value = this.current?.handle('option:toggle', arg);
+      const value = this.current?.handle('get_option_toggle', arg);
       return typeof value === 'string' ? value : boolString(value);
     }
     if (name === 'image_quality') {
@@ -240,13 +240,10 @@ export class WebRuntime {
       this.closeSession();
       return '';
     }
-    if (name === 'query_onlines' || name === 'select_files' && !this.current) {
-      if (name === 'query_onlines') return '';
-    }
+    if (name === 'query_onlines') return '';
     if (SESSION_COMMANDS.has(name)) {
       return this.requireSession(name).handle(name, value);
     }
-    if (name === 'query_onlines') return '';
     throw new Error(`Unsupported Web command: ${name}`);
   }
 

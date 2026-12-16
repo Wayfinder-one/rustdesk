@@ -79,6 +79,19 @@ export interface TransferRequest {
   path?: string;
 }
 
+export interface DownloadJob {
+  id: number;
+  fileNum: number;
+  relativePath: string;
+  totalBytes?: number;
+}
+
+export interface WritableWriter {
+  write(chunk: Uint8Array): Promise<void>;
+  close(): Promise<void>;
+  abort(): Promise<void>;
+}
+
 export function versionToNumber(version: string): number {
   try {
     const parts = version.split('-');

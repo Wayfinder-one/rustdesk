@@ -1,0 +1,364 @@
+import { FileTransferSession, DownloadSink, UploadSource } from './file_transfer';
+import { Message } from './message';
+import { LocalFile, TransferRequest, WritableWriter } from './types';
+
+interface RecordedEvent {
+  name: string;
+  [key: string]: unknown;
+}
+
+function makeEvents(): {
+  events: RecordedEvent[];
+  sink: { emit(name: string, payload: Record<string, unknown>): void };
+} {
+  const events: RecordedEvent[] = [];
+  return {
+    events,
+    sink: {
+      emit(name, payload) {
+        events.push({ ...payload, name });
+      },
+    },
+  };
+}
+
+function makeFiles(options: {
+  messages?: Message[];
+  sink?: DownloadSink;
+  resolveUpload?: (request: TransferRequest) => Promise<UploadSource>;
+} = {}) {
+  const messages = options.messages ?? [];
+  const recorded = makeEvents();
+  const files = new FileTransferSession({
+    send: async (message) => {
+      messages.push(message);
+    },
+    events: recorded.sink,
+    sink: options.sink,
+    resolveUpload: options.resolveUpload,
+  });
+  return { files, messages, events: recorded.events };
+}
+
+function localFile(name: string, relativePath: string, chunks: Uint8Array[]): LocalFile {
+  const size = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  return {
+    name,
+    relativePath,
+    size,
+    stream: () =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const chunk of chunks) controller.enqueue(chunk);
+          controller.close();
+        },
+      }),
+  };
+}
+
+async function waitFor(condition: () => boolean, timeoutMs = 1000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error('waitFor timed out');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+}
+
+test('read_remote_dir sends FileAction and returns Dart-compatible file_dir event', () => {
+  const { files, messages, events } = makeFiles();
+  files.readRemoteDir('/tmp', true);
+  expect(messages[messages.length - 1].file_action?.read_dir).toMatchObject({
+    path: '/tmp',
+    include_hidden: true,
+  });
+  files.handleMessage(
+    Message.fromPartial({
+      file_response: {
+        dir: {
+          id: 0,
+          path: '/tmp',
+          entries: [
+            { entry_type: 4, name: 'a.txt', size: 12 },
+            { entry_type: 0, name: 'sub', size: 0 },
+          ],
+        },
+      },
+    })
+  );
+  const event = events[events.length - 1];
+  expect(event).toMatchObject({ name: 'file_dir', is_local: 'false' });
+  const value = JSON.parse(String(event.value));
+  expect(value.path).toBe('/tmp');
+  expect(value.entries).toHaveLength(2);
+  expect(value.entries[0]).toMatchObject({ name: 'a.txt', entry_type: 4, size: 12 });
+});
+
+test('permission and stale job errors reach only their own job', () => {
+  const { files, events } = makeFiles();
+  files.handleMessage(
+    Message.fromPartial({
+      file_response: { error: { id: 17, error: 'Permission denied', file_num: 3 } },
+    })
+  );
+  expect(events[events.length - 1]).toMatchObject({
+    name: 'job_error',
+    id: '17',
+    file_num: '3',
+    err: 'Permission denied',
+  });
+  expect(files.isActive).toBe(true);
+});
+
+test('create, rename, remove and recursive remove actions validate arguments', () => {
+  const { files, messages } = makeFiles();
+  files.createDir(1, '/tmp/new');
+  expect(messages[0].file_action?.create).toMatchObject({ id: 1, path: '/tmp/new' });
+  files.renameFile(2, '/tmp/a', 'b');
+  expect(messages[1].file_action?.rename).toMatchObject({
+    id: 2,
+    path: '/tmp/a',
+    new_name: 'b',
+  });
+  files.removeFile(3, '/tmp/a', 0);
+  expect(messages[2].file_action?.remove_file).toMatchObject({ id: 3, file_num: 0 });
+  files.readDirToRemoveRecursive(4, '/tmp/dir', true);
+  expect(messages[3].file_action?.all_files).toMatchObject({
+    id: 4,
+    path: '/tmp/dir',
+    include_hidden: true,
+  });
+  files.removeAllEmptyDirs(5, '/tmp/empty');
+  expect(messages[4].file_action?.remove_dir).toMatchObject({
+    id: 5,
+    path: '/tmp/empty',
+    recursive: true,
+  });
+  files.readRemoteEmptyDirsRecursive('/tmp/dir', false);
+  expect(messages[5].file_action?.read_empty_dirs).toMatchObject({
+    path: '/tmp/dir',
+    include_hidden: false,
+  });
+  expect(() => files.createDir(-1, '/tmp')).toThrow('invalid job id');
+  expect(() => files.createDir(1, '')).toThrow('invalid path');
+  expect(() => files.removeFile(1, '/tmp/a', -1)).toThrow('invalid file number');
+  expect(() => files.renameFile(1, '/tmp/a', '../escape')).toThrow('invalid file name');
+});
+
+test('empty_dirs responses keep the Dart JSON event shape', () => {
+  const { files, events } = makeFiles();
+  files.handleMessage(
+    Message.fromPartial({
+      file_response: {
+        empty_dirs: {
+          path: '/tmp/dir',
+          empty_dirs: [{ id: 0, path: '/tmp/dir/empty', entries: [] }],
+        },
+      },
+    })
+  );
+  expect(events[0]).toMatchObject({ name: 'empty_dirs', is_local: 'false' });
+  const value = JSON.parse(String(events[0].value));
+  expect(value.path).toBe('/tmp/dir');
+  expect(value.empty_dirs[0].path).toBe('/tmp/dir/empty');
+});
+
+test('upload sends receive + digest, waits for confirmation, then streams blocks and done', async () => {
+  const source = localFile('a.txt', 'a.txt', [new Uint8Array([1, 2, 3, 4, 5])]);
+  const { files, messages, events } = makeFiles({
+    resolveUpload: async () => ({ files: [source], isDirectory: false }),
+  });
+  await files.sendFiles({ id: 1, to: '/remote/a.txt', fileNum: 0, isRemote: false });
+  expect(messages[0].file_action?.receive).toMatchObject({
+    id: 1,
+    path: '/remote/a.txt',
+    file_num: 0,
+    total_size: 5,
+  });
+  expect(messages[0].file_action?.receive?.files[0]).toMatchObject({
+    entry_type: 4,
+    name: '',
+    size: 5,
+  });
+  expect(messages[1].file_response?.digest).toMatchObject({
+    id: 1,
+    file_num: 0,
+    file_size: 5,
+    is_upload: false,
+  });
+  expect(messages.filter((message) => message.file_response?.block)).toHaveLength(0);
+  files.handleMessage(
+    Message.fromPartial({ file_action: { send_confirm: { id: 1, file_num: 0, offset_blk: 0 } } })
+  );
+  await waitFor(() => events.some((event) => event.name === 'job_done'));
+  const blocks = messages.filter((message) => message.file_response?.block);
+  expect(blocks).toHaveLength(1);
+  expect(blocks[0].file_response?.block?.data).toEqual(new Uint8Array([1, 2, 3, 4, 5]));
+  expect(blocks[0].file_response?.block?.file_num).toBe(0);
+  expect(messages[messages.length - 1].file_response?.done).toMatchObject({
+    id: 1,
+    file_num: 1,
+  });
+  expect(events.find((event) => event.name === 'job_progress')).toMatchObject({
+    id: '1',
+    file_num: '0',
+  });
+  expect(events[events.length - 1]).toMatchObject({ name: 'job_done', id: '1' });
+});
+
+test('upload override confirmation remembers the decision and skip sends no blocks', async () => {
+  const source = localFile('a.txt', 'a.txt', [new Uint8Array([1, 2])]);
+  const { files, messages, events } = makeFiles({
+    resolveUpload: async () => ({ files: [source], isDirectory: false }),
+  });
+  await files.sendFiles({ id: 2, to: '/remote/a.txt', isRemote: false });
+  files.handleMessage(
+    Message.fromPartial({
+      file_response: {
+        digest: {
+          id: 2,
+          file_num: 0,
+          is_upload: true,
+          is_identical: true,
+          file_size: 2,
+          last_modified: 0,
+        },
+      },
+    })
+  );
+  await waitFor(() => events.some((event) => event.name === 'override_file_confirm'));
+  const confirm = events.find((event) => event.name === 'override_file_confirm')!;
+  expect(confirm).toMatchObject({
+    id: '2',
+    file_num: '0',
+    is_upload: 'true',
+    is_identical: 'true',
+  });
+  await files.confirmOverrideFile(2, 0, false, true, true);
+  await waitFor(() => events.some((event) => event.name === 'job_done'));
+  const confirmMessage = messages.find((message) => message.file_action?.send_confirm);
+  expect(confirmMessage?.file_action?.send_confirm).toMatchObject({
+    id: 2,
+    file_num: 0,
+    skip: true,
+  });
+  expect(messages.filter((message) => message.file_response?.block)).toHaveLength(0);
+});
+
+test('a digest with no active upload still emits override_file_confirm with Dart ids', () => {
+  const { files, events } = makeFiles();
+  files.handleMessage(
+    Message.fromPartial({
+      file_response: {
+        digest: { id: 23, file_num: 0, is_upload: true, is_identical: false },
+      },
+    })
+  );
+  expect(events[events.length - 1]).toMatchObject({
+    name: 'override_file_confirm',
+    id: '23',
+    file_num: '0',
+    is_identical: 'false',
+  });
+});
+
+test('download opens a streaming writer before confirming and writes blocks in order', async () => {
+  const writes: Uint8Array[] = [];
+  const writer: WritableWriter = {
+    write: jest.fn(async (chunk: Uint8Array) => {
+      writes.push(chunk);
+    }),
+    close: jest.fn(async () => {}),
+    abort: jest.fn(async () => {}),
+  };
+  const open = jest.fn(async () => writer);
+  const { files, messages, events } = makeFiles({ sink: { open } });
+  await files.sendFiles({
+    id: 5,
+    path: '/remote/dir',
+    to: '/local/dir',
+    fileNum: 0,
+    isRemote: true,
+  });
+  expect(messages[0].file_action?.send).toMatchObject({
+    id: 5,
+    path: '/remote/dir',
+    file_num: 0,
+  });
+  files.handleMessage(
+    Message.fromPartial({
+      file_response: {
+        dir: {
+          id: 5,
+          path: '/remote/dir',
+          entries: [{ entry_type: 4, name: 'sub/a.txt', size: 3 }],
+        },
+      },
+    })
+  );
+  expect(events[events.length - 1]).toMatchObject({ name: 'file_dir' });
+  files.handleMessage(
+    Message.fromPartial({
+      file_response: {
+        digest: { id: 5, file_num: 0, is_upload: false, file_size: 3, last_modified: 0 },
+      },
+    })
+  );
+  await waitFor(() => messages.some((message) => message.file_action?.send_confirm));
+  expect(open).toHaveBeenCalledWith({
+    id: 5,
+    fileNum: 0,
+    relativePath: 'dir/sub/a.txt',
+    totalBytes: 3,
+  });
+  expect(messages[messages.length - 1].file_action?.send_confirm).toMatchObject({
+    id: 5,
+    file_num: 0,
+    offset_blk: 0,
+  });
+  files.handleMessage(
+    Message.fromPartial({
+      file_response: { block: { id: 5, file_num: 0, data: new Uint8Array([7, 8, 9]) } },
+    })
+  );
+  await waitFor(() => writes.length === 1);
+  expect(writes[0]).toEqual(new Uint8Array([7, 8, 9]));
+  files.handleMessage(
+    Message.fromPartial({ file_response: { done: { id: 5, file_num: 1 } } })
+  );
+  await waitFor(() => events.some((event) => event.name === 'job_done'));
+  expect(writer.close).toHaveBeenCalledTimes(1);
+  expect(events[events.length - 1]).toMatchObject({ name: 'job_done', id: '5' });
+});
+
+test('cancel aborts writer and sends cancel exactly once', async () => {
+  const writer: WritableWriter = {
+    write: jest.fn(async () => {}),
+    close: jest.fn(async () => {}),
+    abort: jest.fn(async () => {}),
+  };
+  const { files, messages } = makeFiles({ sink: { open: jest.fn(async () => writer) } });
+  await files.sendFiles({
+    id: 9,
+    path: '/remote/a.txt',
+    to: '/local/a.txt',
+    isRemote: true,
+  });
+  files.handleMessage(
+    Message.fromPartial({
+      file_response: { dir: { id: 9, path: '/remote/a.txt', entries: [] } },
+    })
+  );
+  files.handleMessage(
+    Message.fromPartial({
+      file_response: {
+        digest: { id: 9, file_num: 0, is_upload: false, file_size: 1 },
+      },
+    })
+  );
+  await waitFor(() => messages.some((message) => message.file_action?.send_confirm));
+  await files.cancelJob(9);
+  await files.cancelJob(9);
+  expect(writer.abort).toHaveBeenCalledTimes(1);
+  const cancels = messages.filter((message) => message.file_action?.cancel?.id === 9);
+  expect(cancels).toHaveLength(1);
+});

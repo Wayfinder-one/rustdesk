@@ -1,0 +1,429 @@
+import sodium from 'libsodium-wrappers';
+import type { KeyPair } from 'libsodium-wrappers';
+import { ConfigStore } from './config';
+import {
+  SessionCipher,
+  passwordForChallenge,
+  passwordForHash,
+} from './crypto';
+import { Message, PeerInfo } from './message';
+import {
+  ConnType,
+  IdPk,
+  PunchHoleResponse_Failure,
+  RendezvousMessage,
+} from './rendezvous';
+import { RustDeskSession, SessionTransport } from './session';
+import { MemoryStorage } from './test_storage';
+import { SessionRequest } from './types';
+
+interface RecordedEvent {
+  name: string;
+  [key: string]: unknown;
+}
+
+class FakeTransport implements SessionTransport {
+  onMessage: ((bytes: Uint8Array) => void) | null = null;
+  onClose: (() => void) | null = null;
+  sent: Uint8Array[] = [];
+  opened = false;
+  closed = false;
+  constructor(public url: string) {}
+  async open(): Promise<void> {
+    this.opened = true;
+  }
+  async send(bytes: Uint8Array): Promise<void> {
+    this.sent.push(new Uint8Array(bytes));
+  }
+  close(): void {
+    this.closed = true;
+  }
+  emit(bytes: Uint8Array): void {
+    this.onMessage?.(bytes);
+  }
+}
+
+async function waitUntil(condition: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error('waitUntil timed out');
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+}
+
+class PeerReader {
+  index = 0;
+  constructor(private relay: FakeTransport, private cipher: SessionCipher) {}
+  async next(): Promise<Message> {
+    await waitUntil(() => this.relay.sent.length > this.index);
+    const bytes = this.relay.sent[this.index++];
+    return Message.decode(this.cipher.open(bytes));
+  }
+}
+
+const encoder = new TextEncoder();
+const peerId = '123456789';
+const uuid = 'test-uuid-1';
+
+interface Fixture {
+  store: ConfigStore;
+  events: RecordedEvent[];
+  session: RustDeskSession;
+  transports: FakeTransport[];
+  serverKeys: KeyPair;
+  peerSign: KeyPair;
+  peerBox: KeyPair;
+  keyBase64: string;
+  relayResponse: RendezvousMessage;
+  signedId: Message;
+}
+
+async function createFixture(): Promise<Fixture> {
+  await sodium.ready;
+  const store = new ConfigStore(new MemoryStorage(), new MemoryStorage());
+  const serverKeys = sodium.crypto_sign_keypair();
+  const peerSign = sodium.crypto_sign_keypair();
+  const peerBox = sodium.crypto_box_keypair();
+  const keyBase64 = sodium.to_base64(serverKeys.publicKey);
+  store.set(
+    'option:local',
+    JSON.stringify({ name: 'custom-rendezvous-server', value: 'rd.example.com' })
+  );
+  store.set('option:local', JSON.stringify({ name: 'key', value: keyBase64 }));
+
+  const registered = IdPk.encode(
+    IdPk.fromPartial({ id: peerId, pk: peerSign.publicKey, kx_version: 0 })
+  ).finish();
+  const registeredSigned = sodium.crypto_sign(registered, serverKeys.privateKey);
+  const relayResponse = RendezvousMessage.fromPartial({
+    relay_response: {
+      uuid,
+      pk: registeredSigned,
+      relay_server: 'rd.example.com:21117',
+      version: '1.4.0',
+    },
+  });
+  const signedContent = IdPk.encode(
+    IdPk.fromPartial({ id: peerId, pk: peerBox.publicKey, kx_version: 1 })
+  ).finish();
+  const signedId = Message.fromPartial({
+    signed_id: { id: sodium.crypto_sign(signedContent, peerSign.privateKey) },
+  });
+
+  const transports: FakeTransport[] = [];
+  const events: RecordedEvent[] = [];
+  const session = new RustDeskSession({
+    store,
+    events: {
+      emit(name, payload) {
+        events.push({ ...payload, name });
+      },
+    },
+    transportFactory: (url) => {
+      const transport = new FakeTransport(url);
+      transports.push(transport);
+      return transport;
+    },
+  });
+  return {
+    store,
+    events,
+    session,
+    transports,
+    serverKeys,
+    peerSign,
+    peerBox,
+    keyBase64,
+    relayResponse,
+    signedId,
+  };
+}
+
+interface Connected {
+  reader: PeerReader;
+  relay: FakeTransport;
+  cipher: SessionCipher;
+  idTransport: FakeTransport;
+}
+
+async function connect(
+  fixture: Fixture,
+  request: Omit<SessionRequest, 'peerId'>,
+  options: { expectedKx?: number } = {}
+): Promise<Connected> {
+  const start = fixture.session.start({ ...request, peerId });
+  await waitUntil(
+    () => fixture.transports.length >= 1 && fixture.transports[0].sent.length >= 1
+  );
+  const idTransport = fixture.transports[0];
+  const punch = RendezvousMessage.decode(idTransport.sent[0]);
+  expect(punch.punch_hole_request).toMatchObject({
+    id: peerId,
+    force_relay: true,
+    licence_key: fixture.keyBase64,
+    conn_type:
+      request.kind === 'file'
+        ? ConnType.FILE_TRANSFER
+        : request.kind === 'terminal'
+        ? ConnType.TERMINAL
+        : ConnType.DEFAULT_CONN,
+  });
+  idTransport.emit(RendezvousMessage.encode(fixture.relayResponse).finish());
+  await waitUntil(
+    () => fixture.transports.length >= 2 && fixture.transports[1].sent.length >= 1
+  );
+  const relay = fixture.transports[1];
+  const requestRelay = RendezvousMessage.decode(relay.sent[0]);
+  expect(requestRelay.request_relay).toMatchObject({
+    uuid,
+    licence_key: fixture.keyBase64,
+  });
+  relay.emit(Message.encode(fixture.signedId).finish());
+  await waitUntil(() => relay.sent.length >= 2);
+  const publicKeyMessage = Message.decode(relay.sent[1]);
+  const publicKey = publicKeyMessage.public_key;
+  expect(publicKey).toBeTruthy();
+  const key = sodium.crypto_box_open_easy(
+    publicKey!.symmetric_value,
+    new Uint8Array(24),
+    publicKey!.asymmetric_value,
+    fixture.peerBox.privateKey
+  );
+  let cipher: SessionCipher;
+  if ((publicKey!.kx_version ?? 0) === 0) {
+    cipher = await SessionCipher.create(key);
+  } else {
+    cipher = await SessionCipher.createSplit(key, false, {
+      initiatorPk: publicKey!.asymmetric_value,
+      responderPk: fixture.peerBox.publicKey,
+      advertised: options.expectedKx ?? 1,
+      picked: publicKey!.kx_version,
+    });
+  }
+  await start;
+  expect(fixture.session.state).toBe('authenticating');
+  const reader = new PeerReader(relay, cipher);
+  reader.index = relay.sent.length;
+  return { reader, relay, cipher, idTransport };
+}
+
+async function peerSend(connected: Connected, message: any): Promise<void> {
+  connected.relay.emit(
+    connected.cipher.seal(Message.encode(Message.fromPartial(message)).finish())
+  );
+  await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function twoDisplays(): PeerInfo {
+  return PeerInfo.fromPartial({
+    username: 'alice',
+    hostname: 'workstation',
+    platform: 'Windows',
+    current_display: 0,
+    version: '1.4.0',
+    displays: [
+      { x: 0, y: 0, width: 1920, height: 1080, name: 'Display 1', scale: 1 },
+      { x: 1920, y: 0, width: 2560, height: 1440, name: 'Display 2', scale: 1.25 },
+    ],
+    features: { privacy_mode: false },
+    resolutions: { resolutions: [{ width: 1920, height: 1080 }] },
+  });
+}
+
+test('web session always requests relay and never attempts punch-hole transport', async () => {
+  const fixture = await createFixture();
+  const connected = await connect(fixture, {
+    kind: 'desktop',
+    password: '',
+    loginMethod: '',
+  });
+  expect(fixture.transports).toHaveLength(2);
+  expect(fixture.transports[0].url).toBe('wss://rd.example.com/ws/id');
+  expect(fixture.transports[1].url).toBe('wss://rd.example.com/ws/relay');
+  const punch = RendezvousMessage.decode(fixture.transports[0].sent[0]);
+  expect(punch.punch_hole_request?.force_relay).toBe(true);
+  expect(punch.punch_hole_request?.nat_type).toBe(2);
+  expect(punch.punch_hole_request?.version).toBe('1.4.0');
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(connected.relay.sent).toHaveLength(2);
+  expect(fixture.session.state).toBe('authenticating');
+});
+
+test('offline peer and close-while-connecting are explicit errors', async () => {
+  const offline = await createFixture();
+  const starting = offline.session.start({
+    peerId,
+    kind: 'desktop',
+    password: '',
+    loginMethod: '',
+  });
+  await waitUntil(() => offline.transports.length === 1 && offline.transports[0].sent.length === 1);
+  offline.transports[0].emit(
+    RendezvousMessage.encode(
+      RendezvousMessage.fromPartial({
+        punch_hole_response: { failure: PunchHoleResponse_Failure.OFFLINE },
+      })
+    ).finish()
+  );
+  await expect(starting).rejects.toThrow('Remote desktop is offline');
+  expect(offline.session.state).toBe('error');
+  expect(offline.events[offline.events.length - 1]).toMatchObject({
+    name: 'msgbox',
+    type: 'error',
+    title: 'Connection Error',
+    text: 'Remote desktop is offline',
+  });
+
+  const closing = await createFixture();
+  const pending = closing.session.start({
+    peerId,
+    kind: 'desktop',
+    password: '',
+    loginMethod: '',
+  });
+  await waitUntil(() => closing.transports.length === 1 && closing.transports[0].sent.length === 1);
+  closing.session.close();
+  await expect(pending).rejects.toThrow('stale session');
+  expect(closing.session.state).toBe('closed');
+});
+
+test('hash triggers salted password login request with only VP9/VP8 declared', async () => {
+  const fixture = await createFixture();
+  const connected = await connect(fixture, {
+    kind: 'desktop',
+    password: 'correct horse',
+    loginMethod: '',
+  });
+  await peerSend(connected, { hash: { salt: 'salt', challenge: 'challenge' } });
+  const login = await connected.reader.next();
+  const expected = passwordForChallenge(
+    passwordForHash('correct horse', encoder.encode('salt')),
+    encoder.encode('challenge')
+  );
+  expect(login.login_request?.password).toEqual(expected);
+  expect(login.login_request?.username).toBe(peerId);
+  expect(login.login_request?.video_ack_required).toBe(false);
+  expect(login.login_request?.option?.supported_decoding).toMatchObject({
+    ability_vp9: 1,
+    ability_vp8: 1,
+    ability_h264: 0,
+    ability_h265: 0,
+    ability_av1: 0,
+  });
+  await peerSend(connected, { login_response: { error: 'Wrong Password' } });
+  await waitUntil(() =>
+    fixture.events.some((event) => event.name === 'msgbox' && event.type === 're-input-password')
+  );
+  expect(fixture.store.get('option:peer', 'password')).toBe('');
+  fixture.session.login('another password');
+  const retry = await connected.reader.next();
+  expect(retry.login_request?.password).toEqual(
+    passwordForChallenge(
+      passwordForHash('another password', encoder.encode('salt')),
+      encoder.encode('challenge')
+    )
+  );
+  expect(retry.login_request?.password).not.toEqual(expected);
+});
+
+test('peer_info is emitted only after successful login and exposes display metadata', async () => {
+  const fixture = await createFixture();
+  const connected = await connect(fixture, {
+    kind: 'desktop',
+    password: '',
+    loginMethod: '',
+  });
+  await peerSend(connected, { login_response: { peer_info: twoDisplays() } });
+  await waitUntil(() => fixture.events.some((event) => event.name === 'peer_info'));
+  expect(fixture.session.state).toBe('ready');
+  const peerInfoEvent = fixture.events.find((event) => event.name === 'peer_info')!;
+  expect(peerInfoEvent.username).toBe('alice');
+  expect(peerInfoEvent.platform).toBe('Windows');
+  expect(peerInfoEvent.features).toBe(JSON.stringify({ privacy_mode: false }));
+  const displays = JSON.parse(String(peerInfoEvent.displays));
+  expect(displays).toHaveLength(2);
+  expect(displays[0]).toMatchObject({ width: 1920, height: 1080, cursor_embedded: 0 });
+  expect(displays[1]).toMatchObject({ width: 2560, height: 1440, scaled_width: 2048 });
+  expect(peerInfoEvent.current_display).toBe('0');
+  expect(fixture.session.handle('platform')).toBe('Windows');
+});
+
+test('display switching resets old video/input generation and sends capture messages', async () => {
+  const fixture = await createFixture();
+  const connected = await connect(fixture, {
+    kind: 'desktop',
+    password: '',
+    loginMethod: '',
+  });
+  await peerSend(connected, { login_response: { peer_info: twoDisplays() } });
+  await waitUntil(() => fixture.session.state === 'ready');
+  const input = (fixture.session as any).input;
+  const video = (fixture.session as any).video;
+  const oldLayout = input.getLayout();
+  const resetSpy = jest.spyOn(video, 'reset');
+  fixture.session.handle('switch_display', JSON.stringify({ value: [1], isDesktop: true }));
+  expect(resetSpy).toHaveBeenCalled();
+  const switched = await connected.reader.next();
+  expect(switched.misc?.switch_display).toMatchObject({ display: 1, width: 0, height: 0 });
+  const captured = await connected.reader.next();
+  expect(captured.misc?.capture_displays?.set).toEqual([1]);
+  const layout = input.getLayout();
+  expect(layout).toMatchObject({ display: 1, width: 2560, height: 1440 });
+  expect(layout.generation).toBeGreaterThan(oldLayout.generation);
+  expect(() =>
+    input.mapClientPoint({ x: 1, y: 1, generation: oldLayout.generation })
+  ).toThrow('stale display');
+  expect(() => fixture.session.switchDisplay(new Int32Array([0, 1]))).toThrow(
+    'invalid display'
+  );
+});
+
+test('old kx peers use the single-key cipher path', async () => {
+  const fixture = await createFixture();
+  const oldPeerSign = sodium.crypto_sign_keypair();
+  const oldPeerBox = sodium.crypto_box_keypair();
+  const registered = IdPk.encode(
+    IdPk.fromPartial({ id: peerId, pk: oldPeerSign.publicKey, kx_version: 0 })
+  ).finish();
+  fixture.relayResponse = RendezvousMessage.fromPartial({
+    relay_response: {
+      uuid,
+      pk: sodium.crypto_sign(registered, fixture.serverKeys.privateKey),
+      relay_server: 'rd.example.com:21117',
+      version: '1.2.3',
+    },
+  });
+  const content = IdPk.encode(
+    IdPk.fromPartial({ id: peerId, pk: oldPeerBox.publicKey, kx_version: 0 })
+  ).finish();
+  fixture.signedId = Message.fromPartial({
+    signed_id: { id: sodium.crypto_sign(content, oldPeerSign.privateKey) },
+  });
+  // The helper creates peerBox with kx 1; recreate the transport using oldPeerBox.
+  await sodium.ready;
+  const start = fixture.session.start({
+    peerId,
+    kind: 'desktop',
+    password: 'pw',
+    loginMethod: '',
+  });
+  await waitUntil(() => fixture.transports.length === 1 && fixture.transports[0].sent.length === 1);
+  fixture.transports[0].emit(RendezvousMessage.encode(fixture.relayResponse).finish());
+  await waitUntil(() => fixture.transports.length === 2 && fixture.transports[1].sent.length === 1);
+  fixture.transports[1].emit(Message.encode(fixture.signedId).finish());
+  await waitUntil(() => fixture.transports[1].sent.length >= 2);
+  const publicKey = Message.decode(fixture.transports[1].sent[1]).public_key!;
+  expect(publicKey.kx_version).toBe(0);
+  const key = sodium.crypto_box_open_easy(
+    publicKey.symmetric_value,
+    new Uint8Array(24),
+    publicKey.asymmetric_value,
+    oldPeerBox.privateKey
+  );
+  await start;
+  const cipher = await SessionCipher.create(key);
+  fixture.transports[1].emit(cipher.seal(Message.encode(Message.fromPartial({ hash: { salt: 's', challenge: 'c' } })).finish()));
+  await waitUntil(() => fixture.transports[1].sent.length >= 3);
+  const login = Message.decode(cipher.open(fixture.transports[1].sent[2]));
+  expect(login.login_request).toBeTruthy();
+});
