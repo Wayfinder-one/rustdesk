@@ -3218,7 +3218,6 @@ jobs:
             flatpak/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.flatpak
 
   build-rustdesk-web:
-    if: False
     needs: [validate-update-metadata-keys]
     name: build-rustdesk-web
     runs-on: ubuntu-22.04
@@ -3238,7 +3237,12 @@ jobs:
       - name: Prepare env
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y wget npm
+          sudo apt-get install -y protobuf-compiler
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "20"
 
       - name: Install flutter
         uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225  # v2.12.0; https://github.com/subosito/flutter-action/issues/277
@@ -3263,42 +3267,46 @@ jobs:
             bash .github/patches/apply_flutter_3.44_web_patches.sh
           fi
 
+      - name: Test web core
+        working-directory: flutter/web/js
+        run: |
+          npm ci
+          npm run generate:proto
+          npm test -- --runInBand
+          npm run typecheck
+          npm run build
+
       - name: Get Flutter packages (lockfile enforced)
         working-directory: flutter
         run: flutter pub get --enforce-lockfile
 
-      # https://rustdesk.com/docs/en/dev/build/web/
       - name: Build web
         shell: bash
         run: |
-          pushd flutter/web/js
-          npm install yarn -g
-          npm install typescript -g
-          npm install protoc -g
-          # Install protoc first, see: https://google.github.io/proto-lens/installing-protoc.html
-          npm install ts-proto
-          # Only works with vite <= 2.8, see: https://github.com/vitejs/vite/blob/main/docs/guide/build.md#chunking-strategy
-          npm install vite@2.8
-          yarn install && yarn build
-          popd
-
-          pushd flutter/web
-          wget https://github.com/rustdesk/doc.rustdesk.com/releases/download/console/web_deps.tar.gz
-          # The `console` release is re-uploaded in place: new web deps need their hash here.
-          echo "b66011c4fc066b90c46ba0c78884fe5d1a7e5a7fad3dce401300ad893de63818  web_deps.tar.gz" | sha256sum -c -
-          tar xzf web_deps.tar.gz
-          popd
-
+          # flutter build web copies everything under flutter/web into build/web.
+          # Drop the JS dependency tree first and prune copied sources afterwards
+          # so the packaged site only carries the static app and the Vite bundle.
+          rm -rf flutter/web/js/node_modules
           pushd flutter
           flutter build web --release
-          cd build
-          cp ../web/README.md web
-          # TODO: Remove the following line when the web is almost complete.
-          echo -e "\n\nThis build is for preview and not full functionality." >> web/README.md
-          dir_name="rustdesk-${{ env.VERSION }}-${{ env.RELEASE_NAME }}"
-          mv web "${dir_name}" && tar czf "${dir_name}".tar.gz "${dir_name}"
-          sha256sum "${dir_name}".tar.gz
           popd
+
+          test -f flutter/build/web/index.html
+          test -f flutter/build/web/main.dart.js
+          test -f flutter/build/web/js/dist/index.js
+          find flutter/build/web/js -mindepth 1 -maxdepth 1 ! -name dist -exec rm -rf {} +
+          rm -f flutter/build/web/README.md
+          dir_name="rustdesk-${{ env.VERSION }}-${{ env.RELEASE_NAME }}"
+          mv flutter/build/web "flutter/build/${dir_name}"
+          tar -C flutter/build -czf "flutter/build/${dir_name}.tar.gz" "${dir_name}"
+          sha256sum "flutter/build/${dir_name}.tar.gz"
+
+      - name: Upload web build
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rustdesk-${{ env.VERSION }}-${{ env.RELEASE_NAME }}
+          path: flutter/build/rustdesk-${{ env.VERSION }}-${{ env.RELEASE_NAME }}.tar.gz
+          if-no-files-found: error
 
       - name: Publish web
         if: env.UPLOAD_ARTIFACT == 'true'
