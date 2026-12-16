@@ -469,7 +469,7 @@ test('in-memory conn token is reused locally and never sent to the rendezvous se
 });
 
 
-test('multi_clipboards chooses the first text entry and reuses local clipboard receive path', async () => {
+test('multi_clipboards accepts text and image entries through the clipboard controller', async () => {
   const fixture = await createFixture();
   const connected = await connect(fixture, {
     kind: 'desktop',
@@ -477,8 +477,13 @@ test('multi_clipboards chooses the first text entry and reuses local clipboard r
     loginMethod: '',
   });
   const writeText = jest.fn(async (_text: string) => {});
+  const write = jest.fn(async (_items: unknown[]) => {});
   const controller = new ClipboardController({
-    clipboard: { writeText, readText: jest.fn(async () => '') },
+    clipboard: { writeText, readText: jest.fn(async () => ''), write },
+    createClipboardItem: (data) => ({
+      types: Object.keys(data),
+      getType: async (type: string) => data[type],
+    }),
     sendClipboard: jest.fn(),
   });
   (fixture.session as any).clipboard = controller;
@@ -500,8 +505,40 @@ test('multi_clipboards chooses the first text entry and reuses local clipboard r
       ],
     },
   });
-  await new Promise((resolve) => setTimeout(resolve, 10));
-  expect(writeText).toHaveBeenCalledTimes(1);
+  await waitUntil(() => write.mock.calls.length === 1);
+  expect(write.mock.calls[0][0][0]).toMatchObject({ types: ['image/png'] });
+  expect(controller.pendingImagePng).toBeUndefined();
+});
+
+test('web paste shortcut syncs the local clipboard before replaying the held modifiers', async () => {
+  const fixture = await createFixture();
+  const connected = await connect(fixture, {
+    kind: 'desktop',
+    password: '',
+    loginMethod: '',
+  });
+  fixture.store.set(
+    'option:session',
+    JSON.stringify({ name: 'keyboard_mode', value: 'map' })
+  );
+  const sendLocal = jest.fn(async () => true);
+  (fixture.session as any).clipboard = {
+    sendLocal,
+    state: { pending: false, reason: '' },
+  };
+  fixture.session.handle(
+    'clipboard_paste_local',
+    JSON.stringify({ ctrl: 'true', shift: 'false', command: 'false' })
+  );
+  const events = [];
+  for (let i = 0; i < 4; i++) events.push((await connected.reader.next()).key_event);
+  expect(sendLocal).toHaveBeenCalledTimes(1);
+  expect(events.map((event) => [event?.down, event?.chr, event?.mode])).toEqual([
+    [true, 0x1d, 1],
+    [true, 0x2f, 1],
+    [false, 0x2f, 1],
+    [false, 0x1d, 1],
+  ]);
 });
 
 test('leaving view-only sends BoolOption.No and restores remembered toggles', async () => {

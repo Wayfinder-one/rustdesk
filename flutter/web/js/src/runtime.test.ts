@@ -155,3 +155,46 @@ test('cursor updates and resets are accepted instead of throwing bridge errors',
   expect(runtime.set('cursor', 'auto')).toBe('');
   expect(runtime.set('cursor', JSON.stringify({ url: 'default', hotx: 0, hoty: 0 }))).toBe('');
 });
+
+
+test('browser fullscreen uses the Fullscreen API and reports changes', () => {
+  const doc: any = {
+    fullscreenElement: null,
+    documentElement: {
+      requestFullscreen: jest.fn(() => {
+        doc.fullscreenElement = doc.documentElement;
+        return Promise.resolve();
+      }),
+    },
+    exitFullscreen: jest.fn(() => {
+      doc.fullscreenElement = null;
+      return Promise.resolve();
+    }),
+  };
+  const previousDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const previousCallback = (globalThis as any).onFullscreenChanged;
+  const changed = jest.fn();
+  Object.defineProperty(globalThis, 'document', {
+    value: doc,
+    configurable: true,
+    writable: true,
+  });
+  (globalThis as any).onFullscreenChanged = changed;
+  try {
+    const runtime = new WebRuntime(makeStore(), () => new FakeSession());
+    expect(runtime.get('fullscreen')).toBe('N');
+    runtime.set('fullscreen', 'Y');
+    expect(doc.documentElement.requestFullscreen).toHaveBeenCalledTimes(1);
+    expect(runtime.get('fullscreen')).toBe('Y');
+    runtime.notifyFullscreenChanged(true);
+    expect(changed).toHaveBeenLastCalledWith(true);
+    runtime.set('fullscreen', 'N');
+    expect(doc.exitFullscreen).toHaveBeenCalledTimes(1);
+    expect(runtime.get('fullscreen')).toBe('N');
+  } finally {
+    if (previousDocument) Object.defineProperty(globalThis, 'document', previousDocument);
+    else delete (globalThis as any).document;
+    if (previousCallback === undefined) delete (globalThis as any).onFullscreenChanged;
+    else (globalThis as any).onFullscreenChanged = previousCallback;
+  }
+});

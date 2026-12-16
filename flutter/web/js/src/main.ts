@@ -25,9 +25,14 @@ try {
   console.warn('Terminal bootstrap failed', error);
 }
 
+document.addEventListener('fullscreenchange', () => {
+  runtime.notifyFullscreenChanged(Boolean(document.fullscreenElement));
+});
+window.addEventListener('focus', () => runtime.syncLocalClipboard());
 window.addEventListener('blur', () => runtime.releaseAll());
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') runtime.releaseAll();
+  else runtime.syncLocalClipboard();
 });
 window.addEventListener('beforeunload', () => {
   try {

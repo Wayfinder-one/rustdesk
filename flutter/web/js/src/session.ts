@@ -28,7 +28,7 @@ import {
 } from './rendezvous';
 import { WssTransport } from './transport';
 import { WEB_CLIENT_VERSION } from './runtime';
-import { ClipboardController } from './clipboard';
+import { ClipboardController, ClipboardPayload } from './clipboard';
 import { BrowserFilePicker, BrowserFileSink } from './browser_files';
 import { FileTransferSession, UploadSource } from './file_transfer';
 import { InputController } from './input';
@@ -265,17 +265,7 @@ export class RustDeskSession {
       deps.clipboard ??
       new ClipboardController({
         clipboard: undefined,
-        sendClipboard: (content) => {
-          void this.send(
-            Message.fromPartial({
-              clipboard: {
-                content,
-                compress: false,
-                format: ClipboardFormat.Text,
-              },
-            })
-          );
-        },
+        sendClipboard: (payload) => this.sendClipboard(payload),
         onState: (state) => {
           const callback = (globalThis as any).onClipboardState;
           if (typeof callback === 'function') {
@@ -288,15 +278,12 @@ export class RustDeskSession {
           if (state.pending && state.reason === 'permission') {
             this.emit('toast', {
               type: 'info',
-              text: 'Clipboard permission is needed. Use the toolbar "Update client clipboard" action to copy the received text.',
+              text: 'Clipboard permission is needed. Use the toolbar "Update client clipboard" action to copy the received clipboard content.',
               dur_msec: 5000,
             });
           }
         },
-        isAllowed: () =>
-          this.permissions.get('clipboard') !== false &&
-          !this.storeFlag('disable-clipboard') &&
-          this.toggles.get('view-only') !== true,
+        isAllowed: () => this.clipboardAllowed(),
       });
     this.files =
       deps.files ??
@@ -685,14 +672,24 @@ export class RustDeskSession {
       case 'input_os_password':
         return this.input.inputOsPassword(String(value ?? ''));
       case 'clipboard_send_local':
-        void this.clipboard.sendLocal().catch((error) => {
-          this.reportFeatureError('Clipboard Error', errorText(error));
-        });
+        void this.sendLocalClipboardWithFeedback('menu');
         return '';
       case 'clipboard_copy_pending':
         void this.clipboard.copyPendingToLocal().catch((error) => {
           this.reportFeatureError('Clipboard Error', errorText(error));
         });
+        return '';
+      case 'clipboard_paste_local': {
+        const data = parseJson(value) as Record<string, unknown>;
+        void this.pasteLocalClipboard({
+          ctrl: boolValue(data?.ctrl),
+          shift: boolValue(data?.shift),
+          command: boolValue(data?.command),
+        });
+        return '';
+      }
+      case 'clipboard_sync_local':
+        void this.syncLocalClipboard();
         return '';
       case 'clipboard_state':
         return JSON.stringify(this.clipboard.state);
@@ -1496,32 +1493,196 @@ export class RustDeskSession {
     }
   }
 
+  private clipboardAllowed(): boolean {
+    return (
+      this.permissions.get('clipboard') !== false &&
+      !this.storeFlag('disable-clipboard') &&
+      this.toggles.get('view-only') !== true
+    );
+  }
+
+  private peerSupportsMultiClipboard(): boolean {
+    const version = this.peerInfo?.version ?? '';
+    const platform = this.peerInfo?.platform ?? '';
+    if (versionToNumber(version) < versionToNumber('1.3.0')) return false;
+    if (platform === '' || platform === 'iOS') return false;
+    if (
+      platform === 'Android' &&
+      versionToNumber(version) < versionToNumber('1.3.3')
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  private async sendClipboard(payload: ClipboardPayload): Promise<void> {
+    const text = payload.text ?? '';
+    if (payload.imagePng && payload.imagePng.length > 0) {
+      const image = {
+        content: payload.imagePng,
+        compress: false,
+        format: ClipboardFormat.ImagePng,
+      };
+      if (text && this.peerSupportsMultiClipboard()) {
+        await this.send({
+          multi_clipboards: {
+            clipboards: [
+              {
+                content: new TextEncoder().encode(text),
+                compress: false,
+                format: ClipboardFormat.Text,
+              },
+              image,
+            ],
+          },
+        });
+      } else {
+        await this.send({ clipboard: image });
+      }
+      return;
+    }
+    await this.send({
+      clipboard: {
+        content: new TextEncoder().encode(text),
+        compress: false,
+        format: ClipboardFormat.Text,
+      },
+    });
+  }
+
+  private async sendLocalClipboardWithFeedback(
+    source: 'menu' | 'paste'
+  ): Promise<boolean> {
+    try {
+      const sent = await this.clipboard.sendLocal();
+      if (!sent && this.clipboardAllowed()) {
+        this.emit('toast', {
+          type: 'info',
+          text: 'Clipboard access was not granted. Allow clipboard access in your browser and try again.',
+          dur_msec: 5000,
+        });
+      }
+      return sent;
+    } catch (error) {
+      if (source === 'menu' || source === 'paste') {
+        this.reportFeatureError('Clipboard Error', errorText(error));
+      }
+      return false;
+    }
+  }
+
+  private async pasteLocalClipboard(modifiers: {
+    ctrl: boolean;
+    shift: boolean;
+    command: boolean;
+  }): Promise<void> {
+    await this.sendLocalClipboardWithFeedback('paste');
+    this.sendPasteShortcut(modifiers);
+  }
+
+  private sendPasteShortcut(modifiers: {
+    ctrl: boolean;
+    shift: boolean;
+    command: boolean;
+  }): void {
+    const mode = this.deps.store.get('option:session', 'keyboard_mode');
+    if (mode === 'map') {
+      const send = (usbHid: number, down: boolean, name = '') =>
+        this.input.sendFlutterKey({ name, usbHid, lockModes: 0, down });
+      if (modifiers.ctrl) send(0xe0, true);
+      if (modifiers.shift) send(0xe1, true);
+      if (modifiers.command) send(0xe3, true);
+      send(0x19, true, 'v');
+      send(0x19, false, 'v');
+      if (modifiers.command) send(0xe3, false);
+      if (modifiers.shift) send(0xe1, false);
+      if (modifiers.ctrl) send(0xe0, false);
+      return;
+    }
+    const modifiersPayload = {
+      ctrl: modifiers.ctrl,
+      shift: modifiers.shift,
+      command: modifiers.command,
+    };
+    const codes: string[] = [];
+    if (modifiers.ctrl) codes.push('VK_CONTROL');
+    if (modifiers.shift) codes.push('VK_SHIFT');
+    if (modifiers.command) codes.push('Meta');
+    for (const name of codes) {
+      this.input.sendInputKey(JSON.stringify({ name, down: 'true', ...modifiersPayload }));
+    }
+    this.input.sendInputKey(
+      JSON.stringify({ name: 'VK_V', down: 'true', ...modifiersPayload })
+    );
+    this.input.sendInputKey(
+      JSON.stringify({ name: 'VK_V', down: 'false', ...modifiersPayload })
+    );
+    for (const name of codes.slice().reverse()) {
+      this.input.sendInputKey(JSON.stringify({ name, down: 'false', ...modifiersPayload }));
+    }
+  }
+
+  private async syncLocalClipboard(): Promise<void> {
+    if (this.state !== 'ready' || !this.clipboardAllowed()) return;
+    if (this.clipboard.state.pending) return;
+    const permissions = (globalThis as any).navigator?.permissions;
+    if (typeof permissions?.query !== 'function') return;
+    try {
+      const status = await permissions.query({ name: 'clipboard-read' });
+      if (!status || status.state !== 'granted') return;
+    } catch (_) {
+      return;
+    }
+    try {
+      await this.clipboard.sendLocal({ onlyIfChanged: true });
+    } catch (error) {
+      console.warn('Clipboard sync failed', error);
+    }
+  }
+
   private handleMultiClipboards(multi: {
-    clipboards: Array<{
+    clipboards?: Array<{
       compress: boolean;
       content: Uint8Array;
       format: ClipboardFormat;
+      width?: number;
+      height?: number;
     }>;
   }): void {
-    const text = (multi.clipboards ?? []).find(
-      (clip) => clip.format === ClipboardFormat.Text
-    );
-    if (text) this.handleClipboard(text);
+    this.handleClipboards(multi.clipboards ?? []);
   }
 
   private handleClipboard(clip: {
     compress: boolean;
     content: Uint8Array;
     format: ClipboardFormat;
+    width?: number;
+    height?: number;
   }): void {
-    if (clip.format !== ClipboardFormat.Text) return;
+    this.handleClipboards([clip]);
+  }
+
+  private handleClipboards(
+    clipboards: Array<{
+      compress: boolean;
+      content: Uint8Array;
+      format: ClipboardFormat;
+      width?: number;
+      height?: number;
+    }>
+  ): void {
     if (
-      this.toggles.get('view-only') === true ||
-      this.storeFlag('disable-clipboard')
+      !clipboards.some(
+        (clip) =>
+          clip.format === ClipboardFormat.Text ||
+          clip.format === ClipboardFormat.ImagePng ||
+          clip.format === ClipboardFormat.ImageRgba
+      )
     ) {
       return;
     }
-    void this.clipboard.receiveRemote(clip.content, clip.compress).catch((error) => {
+    if (!this.clipboardAllowed()) return;
+    void this.clipboard.receiveRemoteClipboards(clipboards).catch((error) => {
       console.warn('Clipboard write failed', error);
     });
   }

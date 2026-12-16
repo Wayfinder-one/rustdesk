@@ -25,6 +25,7 @@ import 'relative_mouse_model.dart';
 import 'wheel_notch_accumulator.dart';
 import '../common.dart';
 import '../consts.dart';
+import '../web/dummy.dart' if (dart.library.html) '../web/web_unique.dart';
 
 /// Mouse button enum.
 enum MouseButtons { left, right, wheel, back, forward }
@@ -880,6 +881,9 @@ class InputModel {
     if (isWeb && _tryDispatchFlutterShortcut(e)) {
       return KeyEventResult.handled;
     }
+    if (_handleWebPasteShortcut(e)) {
+      return KeyEventResult.handled;
+    }
     if (isWindows || isLinux) {
       // Ignore meta keys. Because flutter window will loose focus if meta key is pressed.
       if (e.physicalKey == PhysicalKeyboardKey.metaLeft ||
@@ -984,6 +988,17 @@ class InputModel {
     }
 
     return KeyEventResult.handled;
+  }
+
+  // Browsers only expose the local clipboard after a user gesture. Intercept
+  // Ctrl/Cmd+V here, ask JS to sync the clipboard, then let it replay the paste
+  // with the modifiers that were held when the key was pressed.
+  bool _handleWebPasteShortcut(KeyEvent e) {
+    if (!isWeb || e is! KeyDownEvent) return false;
+    if (e.logicalKey != LogicalKeyboardKey.keyV) return false;
+    if (alt || !(ctrl || command)) return false;
+    webClipboardPasteLocal(ctrl: ctrl, shift: shift, command: command);
+    return true;
   }
 
   void _trackFlutterShortcutKey(

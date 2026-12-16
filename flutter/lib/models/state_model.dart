@@ -136,6 +136,7 @@ class StateGlobal {
     if (isWebDesktop) {
       platformFFI.setFullscreenCallback((v) {
         _fullscreen.value = v;
+        _showTabBar.value = !v;
       });
     }
   }

@@ -25,6 +25,11 @@ void webClipboardCopyPending() {
   throw UnimplementedError("webClipboardCopyPending");
 }
 
+void webClipboardPasteLocal(
+    {required bool ctrl, required bool shift, required bool command}) {
+  throw UnimplementedError("webClipboardPasteLocal");
+}
+
 void openWebTerminal(String peerId) {
   throw UnimplementedError("openWebTerminal");
 }

@@ -40,6 +40,18 @@ void webClipboardCopyPending() {
   js.context.callMethod('setByName', ['clipboard_copy_pending']);
 }
 
+void webClipboardPasteLocal(
+    {required bool ctrl, required bool shift, required bool command}) {
+  js.context.callMethod('setByName', [
+    'clipboard_paste_local',
+    jsonEncode({
+      'ctrl': ctrl ? 'true' : 'false',
+      'shift': shift ? 'true' : 'false',
+      'command': command ? 'true' : 'false',
+    })
+  ]);
+}
+
 void openWebTerminal(String peerId) {
   js.context.callMethod('setByName', ['open_terminal_page', peerId]);
 }

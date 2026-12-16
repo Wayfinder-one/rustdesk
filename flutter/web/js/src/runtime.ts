@@ -54,6 +54,7 @@ const SESSION_COMMANDS = new Set([
   'select_files',
   'clipboard_send_local',
   'clipboard_copy_pending',
+  'clipboard_paste_local',
   'open_terminal',
   'send_terminal_input',
   'resize_terminal',
@@ -144,6 +145,8 @@ export class WebRuntime {
     switch (name) {
       case 'get_image_quality':
         return this.current ? String(this.current.handle('get_image_quality') ?? '') : '';
+      case 'fullscreen':
+        return this.isBrowserFullscreen() ? 'Y' : 'N';
       case 'app-name':
         return 'RustDesk';
       case 'version':
@@ -254,11 +257,84 @@ export class WebRuntime {
     // Native cursor updates are cosmetic on the Web; accept them so cursor
     // changes/resets do not surface as uncaught bridge errors.
     if (name === 'cursor') return '';
+    if (name === 'fullscreen') {
+      this.setBrowserFullscreen(value);
+      return '';
+    }
     if (name === 'open_terminal_page') return this.openTerminalTab(value);
     if (SESSION_COMMANDS.has(name)) {
       return this.requireSession(name).handle(name, value);
     }
     throw new Error(`Unsupported Web command: ${name}`);
+  }
+
+  private browserDocument(): any {
+    return (globalThis as any).document;
+  }
+
+  private isBrowserFullscreen(): boolean {
+    return !!this.browserDocument()?.fullscreenElement;
+  }
+
+  private setBrowserFullscreen(value: unknown): void {
+    const doc = this.browserDocument();
+    if (!doc) return;
+    const enable =
+      value === true || value === 'true' || value === 'Y' || value === 'y';
+    if (enable) {
+      if (doc.fullscreenElement) return;
+      const target = doc.documentElement ?? doc.body;
+      if (typeof target?.requestFullscreen !== 'function') {
+        console.warn('Fullscreen API is unavailable in this browser');
+        this.notifyFullscreenChanged(false);
+        return;
+      }
+      try {
+        const result = target.requestFullscreen();
+        if (result && typeof result.catch === 'function') {
+          result.catch((error: unknown) => {
+            console.warn('Fullscreen request failed', error);
+            this.notifyFullscreenChanged(false);
+          });
+        }
+      } catch (error) {
+        console.warn('Fullscreen request failed', error);
+        this.notifyFullscreenChanged(false);
+      }
+      return;
+    }
+    if (!doc.fullscreenElement) return;
+    if (typeof doc.exitFullscreen !== 'function') return;
+    try {
+      const result = doc.exitFullscreen();
+      if (result && typeof result.catch === 'function') {
+        result.catch((error: unknown) => {
+          console.warn('Failed to exit fullscreen', error);
+        });
+      }
+    } catch (error) {
+      console.warn('Failed to exit fullscreen', error);
+    }
+  }
+
+  notifyFullscreenChanged(active: boolean): void {
+    const callback = (globalThis as any).onFullscreenChanged;
+    if (typeof callback !== 'function') return;
+    try {
+      callback(active);
+    } catch (error) {
+      console.error('Fullscreen event handler failed', error);
+    }
+  }
+
+  /** Sync the local clipboard after the user returns to this tab, when allowed. */
+  syncLocalClipboard(): void {
+    if (!this.current) return;
+    try {
+      this.current.handle('clipboard_sync_local');
+    } catch (_) {
+      // Clipboard sync is best-effort; paste remains available in the toolbar.
+    }
   }
 
   releaseAll(): void {
