@@ -174,14 +174,23 @@ export class WebRuntime {
       case 'envvar':
         return this.env[arg] ?? '';
       case 'peer_exists':
-        return boolString(false);
+        return boolString(this.store.peers.has(arg));
       case 'peer_has_password':
-        return 'false';
+        return boolString(this.store.peers.hasPassword(arg));
       case 'load_recent_peers':
+        this.emitRegisteredEvent({
+          name: 'load_recent_peers',
+          peers: JSON.stringify(this.store.peers.recentPeers()),
+        });
+        return '';
       case 'load_fav_peers':
+        this.emitRegisteredEvent({
+          name: 'load_fav_peers',
+          peers: JSON.stringify(this.favoritePeers()),
+        });
         return '';
       case 'load_recent_peers_sync':
-        return JSON.stringify({ peers: '[]' });
+        return JSON.stringify({ peers: JSON.stringify(this.store.peers.recentPeers()) });
       case 'main_display':
         return this.mainDisplay();
       case 'screen_info':
@@ -261,6 +270,14 @@ export class WebRuntime {
       this.setBrowserFullscreen(value);
       return '';
     }
+    if (name === 'fav') {
+      this.store.rawSet('fav', JSON.stringify(this.parseFavoriteIds(value)));
+      return '';
+    }
+    if (name === 'remove_peer') {
+      this.store.peers.remove(String(value ?? ''));
+      return '';
+    }
     if (name === 'open_terminal_page') return this.openTerminalTab(value);
     if (SESSION_COMMANDS.has(name)) {
       return this.requireSession(name).handle(name, value);
@@ -325,6 +342,33 @@ export class WebRuntime {
     } catch (error) {
       console.error('Fullscreen event handler failed', error);
     }
+  }
+
+  private parseFavoriteIds(value: unknown): string[] {
+    const parsed = parseJson(value);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((id): id is string => typeof id === 'string' && id !== '');
+  }
+
+  private favoritePeers(): ReturnType<ConfigStore['peers']['peersForIds']> {
+    return this.store.peers.peersForIds(this.parseFavoriteIds(this.store.rawGet('fav')));
+  }
+
+  private emitRegisteredEvent(event: Record<string, unknown>): void {
+    const message = JSON.stringify(event);
+    const deliver = () => {
+      const callback = (globalThis as any).onRegisteredEvent;
+      if (typeof callback !== 'function') return;
+      try {
+        callback(message);
+      } catch (error) {
+        console.error('Web registered event handler failed', error);
+      }
+    };
+    // Match the native async event delivery: the Flutter caller may be inside
+    // a build when it requests the peer list.
+    if (typeof setTimeout === 'function') setTimeout(deliver, 0);
+    else deliver();
   }
 
   /** Sync the local clipboard after the user returns to this tab, when allowed. */
@@ -430,6 +474,7 @@ export class WebRuntime {
     if (data.conn_token) request.connToken = String(data.conn_token);
     if (data.switch_uuid) request.switchUuid = String(data.switch_uuid);
     if (data.force_relay !== undefined) request.forceRelay = Boolean(data.force_relay);
+    if (data.is_shared_password) request.isSharedPassword = true;
     this.pending = request;
     return '';
   }

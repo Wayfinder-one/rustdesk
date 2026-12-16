@@ -1,3 +1,5 @@
+import { PeerStore } from './peer_store';
+
 export interface ServerEndpoints {
   idWs: string;
   relayWs: string;
@@ -67,6 +69,36 @@ function parseSetting(value: string): { name: string; value: unknown } {
   return parsed as { name: string; value: unknown };
 }
 
+function parsePeerOptionPayload(
+  value: unknown
+): { id: string; name: string; value: string } | undefined {
+  let parsed: any;
+  try {
+    parsed = typeof value === 'string' ? JSON.parse(value) : value;
+  } catch (_) {
+    return undefined;
+  }
+  if (
+    !parsed ||
+    typeof parsed !== 'object' ||
+    Array.isArray(parsed) ||
+    typeof parsed.id !== 'string' ||
+    !parsed.id ||
+    typeof parsed.name !== 'string' ||
+    !parsed.name
+  ) {
+    return undefined;
+  }
+  return {
+    id: parsed.id,
+    name: parsed.name,
+    value:
+      parsed.value === undefined || parsed.value === null
+        ? ''
+        : String(parsed.value),
+  };
+}
+
 const SCOPE_STORAGE: Record<string, 'local' | 'session'> = {
   'option:local': 'local',
   'option:session': 'session',
@@ -78,11 +110,15 @@ const SCOPE_STORAGE: Record<string, 'local' | 'session'> = {
 };
 
 export class ConfigStore {
+  readonly peers: PeerStore;
+
   constructor(
     private local: Storage,
     private session: Storage,
     private defaults: WebDeploymentDefaults = {}
-  ) {}
+  ) {
+    this.peers = new PeerStore(local);
+  }
 
   private storageFor(name: string): Storage {
     const scope = SCOPE_STORAGE[name];
@@ -93,6 +129,11 @@ export class ConfigStore {
   get(name: string, arg = ''): string {
     if (name === 'option') return this.rawGet(arg);
     if (name === 'options') return this.serverSettingsJson();
+    if (name === 'option:peer') {
+      const setting = parsePeerOptionPayload(arg);
+      if (!setting) return '';
+      return this.peers.getOption(setting.id, setting.name);
+    }
     if (!(name in SCOPE_STORAGE)) return '';
     return this.storageFor(name).getItem(`${name}:${arg}`) ?? '';
   }
@@ -100,6 +141,21 @@ export class ConfigStore {
   set(name: string, value = ''): void {
     if (name === 'option' || name === 'options') {
       this.setLegacySetting(name, value);
+      return;
+    }
+    if (name === 'option:peer') {
+      const setting = parsePeerOptionPayload(value);
+      if (!setting) throw new Error('Invalid peer option payload');
+      if (setting.name === 'password' || setting.name === 'hash') {
+        if (setting.value === '') {
+          this.peers.clearPassword(setting.id);
+          return;
+        }
+        // Plaintext passwords stay out of storage; the session only saves
+        // the salted challenge hash through PeerStore after a successful login.
+        throw new Error('Password persistence is disabled');
+      }
+      this.peers.setOption(setting.id, setting.name, setting.value);
       return;
     }
     const scope = this.storageFor(name);

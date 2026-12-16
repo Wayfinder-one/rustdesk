@@ -198,3 +198,46 @@ test('browser fullscreen uses the Fullscreen API and reports changes', () => {
     else (globalThis as any).onFullscreenChanged = previousCallback;
   }
 });
+
+
+test('peer lists are loaded from local storage and removal updates them', async () => {
+  const store = makeStore();
+  const runtime = new WebRuntime(store, () => new FakeSession());
+  store.peers.recordLogin('111', {
+    username: 'alice',
+    hostname: 'workstation',
+    platform: 'Windows',
+  });
+  store.peers.setPasswordHash('111', new Uint8Array(32).fill(5));
+  const events: any[] = [];
+  const previous = (globalThis as any).onRegisteredEvent;
+  (globalThis as any).onRegisteredEvent = (message: string) => {
+    events.push(JSON.parse(message));
+  };
+  try {
+    expect(runtime.get('peer_exists', '111')).toBe('true');
+    expect(runtime.get('peer_has_password', '111')).toBe('true');
+    expect(runtime.get('peer_exists', 'missing')).toBe('false');
+    runtime.get('load_recent_peers');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(events.at(-1)).toMatchObject({ name: 'load_recent_peers' });
+    expect(JSON.parse(events.at(-1).peers)).toEqual([
+      expect.objectContaining({ id: '111', username: 'alice', hostname: 'workstation' }),
+    ]);
+
+    runtime.set('fav', JSON.stringify(['111']));
+    runtime.get('load_fav_peers');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(events.at(-1)).toMatchObject({ name: 'load_fav_peers' });
+    expect(JSON.parse(events.at(-1).peers)).toHaveLength(1);
+
+    runtime.set('remove_peer', '111');
+    expect(runtime.get('peer_exists', '111')).toBe('false');
+    runtime.get('load_recent_peers');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(JSON.parse(events.at(-1).peers)).toEqual([]);
+  } finally {
+    if (previous === undefined) delete (globalThis as any).onRegisteredEvent;
+    else (globalThis as any).onRegisteredEvent = previous;
+  }
+});

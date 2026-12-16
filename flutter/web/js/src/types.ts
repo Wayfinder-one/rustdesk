@@ -19,6 +19,7 @@ export interface SessionRequest {
   connToken?: string;
   forceRelay?: boolean;
   switchUuid?: string;
+  isSharedPassword?: boolean;
 }
 
 export interface Session {

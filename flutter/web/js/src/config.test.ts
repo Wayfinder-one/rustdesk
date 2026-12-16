@@ -183,3 +183,35 @@ test('native RustDesk server ports are normalized for the WebSocket reverse prox
     key: VALID_KEY,
   });
 });
+
+
+test('peer options are isolated per peer and only a gesture may clear a saved hash', () => {
+  const store = new ConfigStore(new MemoryStorage(), new MemoryStorage());
+  store.set(
+    'option:peer',
+    JSON.stringify({ id: 'p1', name: 'alias', value: 'PC 1' })
+  );
+  store.set(
+    'option:peer',
+    JSON.stringify({ id: 'p2', name: 'alias', value: 'PC 2' })
+  );
+  expect(
+    store.get('option:peer', JSON.stringify({ id: 'p1', name: 'alias' }))
+  ).toBe('PC 1');
+  expect(
+    store.get('option:peer', JSON.stringify({ id: 'p2', name: 'alias' }))
+  ).toBe('PC 2');
+  expect(() =>
+    store.set(
+      'option:peer',
+      JSON.stringify({ id: 'p1', name: 'password', value: 'plaintext' })
+    )
+  ).toThrow('Password persistence is disabled');
+  store.peers.setPasswordHash('p1', new Uint8Array(32).fill(3));
+  expect(store.peers.hasPassword('p1')).toBe(true);
+  store.set(
+    'option:peer',
+    JSON.stringify({ id: 'p1', name: 'password', value: '' })
+  );
+  expect(store.peers.hasPassword('p1')).toBe(false);
+});

@@ -697,3 +697,71 @@ test('flutter key events carry explicit key-up so releases are not repeated key-
   expect(!!up.key_event?.down).toBe(false);
   expect(up.key_event?.chr).toBe(0x1e);
 });
+
+
+test('remembered login stores peer info and the salted password hash locally', async () => {
+  const fixture = await createFixture();
+  const connected = await connect(fixture, {
+    kind: 'desktop',
+    password: '',
+    loginMethod: '',
+  });
+  await peerSend(connected, { hash: { salt: 'salt', challenge: 'challenge' } });
+  await waitUntil(() => fixture.events.some((event) => event.type === 'input-password'));
+  expect(fixture.session.handle('remember')).toBe(false);
+  fixture.session.handle(
+    'login',
+    JSON.stringify({ password: 'secret', os_username: '', os_password: '', remember: true })
+  );
+  const login = await connected.reader.next();
+  const expectedHash = passwordForHash('secret', encoder.encode('salt'));
+  expect(login.login_request?.password).toEqual(
+    passwordForChallenge(expectedHash, encoder.encode('challenge'))
+  );
+  await peerSend(connected, { login_response: { peer_info: twoDisplays() } });
+  await waitUntil(() => fixture.session.state === 'ready');
+
+  const stored = fixture.store.peers.get(peerId)!;
+  expect(stored).toMatchObject({
+    username: 'alice',
+    hostname: 'workstation',
+    platform: 'Windows',
+  });
+  expect(fixture.store.peers.hasPassword(peerId)).toBe(true);
+  expect(fixture.store.peers.getPasswordHash(peerId)).toEqual(expectedHash);
+  expect(fixture.store.peers.recentPeers()).toEqual([
+    expect.objectContaining({
+      id: peerId,
+      username: 'alice',
+      hostname: 'workstation',
+      platform: 'Windows',
+      hash: Buffer.from(expectedHash).toString('base64'),
+    }),
+  ]);
+});
+
+test('a saved password logs in automatically without a password prompt', async () => {
+  const fixture = await createFixture();
+  const savedHash = passwordForHash('saved', encoder.encode('salt'));
+  fixture.store.peers.setPasswordHash(peerId, savedHash);
+  const connected = await connect(fixture, {
+    kind: 'desktop',
+    password: '',
+    loginMethod: '',
+  });
+  expect(fixture.session.handle('remember')).toBe(true);
+  await peerSend(connected, { hash: { salt: 'salt', challenge: 'challenge' } });
+  const login = await connected.reader.next();
+  expect(login.login_request?.password).toEqual(
+    passwordForChallenge(savedHash, encoder.encode('challenge'))
+  );
+  expect(fixture.events.some((event) => event.type === 'input-password')).toBe(false);
+  await peerSend(connected, { login_response: { peer_info: twoDisplays() } });
+  await waitUntil(() => fixture.session.state === 'ready');
+  expect(fixture.store.peers.get(peerId)).toMatchObject({
+    username: 'alice',
+    hostname: 'workstation',
+    platform: 'Windows',
+  });
+  expect(fixture.store.peers.getPasswordHash(peerId)).toEqual(savedHash);
+});

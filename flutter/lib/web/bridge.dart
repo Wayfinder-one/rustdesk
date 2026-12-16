@@ -1114,7 +1114,8 @@ class RustdeskImpl {
 
   Future<bool> mainPeerExists({required String id, dynamic hint}) {
     return Future(
-        () => js.context.callMethod('getByName', ['peer_exists', id]));
+        () =>
+            js.context.callMethod('getByName', ['peer_exists', id]) == 'true');
   }
 
   Future<void> mainLoadRecentPeers({dynamic hint}) {

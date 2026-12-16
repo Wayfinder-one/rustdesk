@@ -243,6 +243,8 @@ export class RustDeskSession {
   private overrides = new Map<string, unknown>();
   private lastImageQuality = 'balanced';
   private lastCustomQuality = 50;
+  private remember = false;
+  private savedPasswordTried = false;
   private lastCustomFps = 30;
 
   constructor(private deps: SessionDeps) {
@@ -311,6 +313,8 @@ export class RustDeskSession {
     const generation = ++this.generation;
     this.request = { ...request };
     this.hash = undefined;
+    this.remember = this.deps.store.peers.hasPassword(request.peerId);
+    this.savedPasswordTried = false;
     const token = parseConnToken(request.connToken);
     this.passwordHash = token.passwordHash;
     this.peerInfo = undefined;
@@ -473,14 +477,22 @@ export class RustDeskSession {
     this.request = undefined;
     this.hash = undefined;
     this.passwordHash = undefined;
+    this.remember = false;
+    this.savedPasswordTried = false;
     this.verifiedPeer = undefined;
     this.common.clear();
     this.toggles.clear();
     this.permissions.clear();
   }
 
-  login(password: string, osUsername = '', osPassword = ''): void {
+  login(
+    password: string,
+    osUsername = '',
+    osPassword = '',
+    remember?: boolean
+  ): void {
     if (!this.hash) throw new Error('login hash has not arrived');
+    if (remember !== undefined) this.remember = remember;
     this.passwordHash = passwordForHash(password, this.hash.salt);
     if (this.request) this.request.password = password;
     this.sendLoginRequest(
@@ -591,7 +603,8 @@ export class RustDeskSession {
         this.login(
           String(data.password ?? ''),
           String(data.os_username ?? ''),
-          String(data.os_password ?? '')
+          String(data.os_password ?? ''),
+          boolValue(data.remember)
         );
         return '';
       }
@@ -601,7 +614,7 @@ export class RustDeskSession {
         return '';
       }
       case 'remember':
-        return false;
+        return this.remember;
       case 'platform':
         return this.getPlatform();
       case 'login_method':
@@ -1143,7 +1156,9 @@ export class RustDeskSession {
     const password = this.request?.password ?? '';
     if (password) {
       this.login(password);
-    } else if (this.passwordHash && this.passwordHash.length > 0) {
+      return;
+    }
+    if (this.passwordHash && this.passwordHash.length > 0) {
       // Continuing a session handed over through an in-memory ConnToken: the
       // password was already salted for this peer when the token was minted.
       this.sendLoginRequest(
@@ -1151,15 +1166,31 @@ export class RustDeskSession {
         '',
         ''
       );
-    } else {
-      this.emit('msgbox', {
-        type: 'input-password',
-        title: 'Password Required',
-        text: '',
-        link: '',
-        hasRetry: '',
-      });
+      return;
     }
+    if (!this.savedPasswordTried) {
+      const saved = this.deps.store.peers.getPasswordHash(
+        this.request?.peerId ?? ''
+      );
+      if (saved) {
+        this.savedPasswordTried = true;
+        this.remember = true;
+        this.passwordHash = saved;
+        this.sendLoginRequest(
+          passwordForChallenge(saved, this.hash.challenge),
+          '',
+          ''
+        );
+        return;
+      }
+    }
+    this.emit('msgbox', {
+      type: 'input-password',
+      title: 'Password Required',
+      text: '',
+      link: '',
+      hasRetry: '',
+    });
   }
 
   private handleLoginResponse(response: {
@@ -1287,6 +1318,32 @@ export class RustDeskSession {
     }
   }
 
+  private rememberPeerLogin(peerInfo: PeerInfo): void {
+    const id = this.request?.peerId ?? '';
+    if (!id) return;
+    try {
+      const peers = this.deps.store.peers;
+      peers.recordLogin(id, {
+        username: peerInfo.username,
+        hostname: peerInfo.hostname,
+        platform: peerInfo.platform,
+      });
+      if (this.remember) {
+        if (
+          !this.request?.isSharedPassword &&
+          this.passwordHash &&
+          this.passwordHash.length > 0
+        ) {
+          peers.setPasswordHash(id, this.passwordHash);
+        }
+      } else {
+        peers.clearPassword(id);
+      }
+    } catch (error) {
+      console.warn('Failed to persist peer login info', error);
+    }
+  }
+
   private handlePeerInfo(peerInfo: PeerInfo): void {
     if (this.request?.kind === 'terminal' && peerInfo.features?.terminal !== true) {
       if (versionToNumber(peerInfo.version || '') < versionToNumber('1.4.1')) {
@@ -1303,6 +1360,7 @@ export class RustDeskSession {
       this.close();
       return;
     }
+    this.rememberPeerLogin(peerInfo);
     this.peerInfo = peerInfo;
     this.state = 'ready';
     this.input.setPeerPlatform(peerInfo.platform || '');
