@@ -555,6 +555,8 @@ export class RustDeskSession {
         return false;
       case 'get_option_toggle':
         return this.toggles.get(String(value ?? '')) === true;
+      case 'common_get':
+        return this.getCommon(String(value ?? ''));
       case 'refresh':
         void this.send({ misc: { refresh_video: true } });
         return '';
@@ -855,6 +857,14 @@ export class RustDeskSession {
 
   getEnableTrustedDevices(): boolean {
     return false;
+  }
+
+  /** In-memory credentials used only for a same-origin terminal child tab. */
+  getTerminalLaunchCredentials(): { password: string; loginMethod: string } {
+    return {
+      password: this.request?.password ?? '',
+      loginMethod: this.request?.loginMethod ?? '',
+    };
   }
 
   toggleOption(name: string): boolean {

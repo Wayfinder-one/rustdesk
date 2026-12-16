@@ -118,6 +118,9 @@ export class WebRuntime {
       const value = this.current?.handle('get_option_toggle', arg);
       return typeof value === 'string' ? value : boolString(value);
     }
+    if (name === 'common') {
+      return this.current ? String(this.current.handle('common_get', arg) ?? '') : '';
+    }
     if (name === 'image_quality') {
       if (this.current) {
         const value = this.current.handle('get_image_quality');
