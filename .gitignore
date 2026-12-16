@@ -55,7 +55,15 @@ examples/**/target/
 vcpkg_installed
 flutter/lib/generated_plugin_registrant.dart
 libsciter.dylib
-flutter/web/
+# RustDesk web client sources are versioned; keep dependencies and generated
+# artifacts out of git.
+flutter/web/js/node_modules/
+flutter/web/js/dist/
+flutter/web/.yarn/
+flutter/web/js/src/message.ts
+flutter/web/js/src/rendezvous.ts
+flutter/web/build/
+flutter/build/
 # libdrmtap is cloned at build time by build.py (not a submodule)
 /third_party/libdrmtap/
 # Local git worktrees
