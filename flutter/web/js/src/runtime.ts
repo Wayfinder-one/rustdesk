@@ -1,0 +1,413 @@
+import { ConfigStore, serverEndpoints } from './config';
+import {
+  Session,
+  SessionEventSink,
+  SessionFactory,
+  SessionKind,
+  SessionRequest,
+  versionToNumber,
+} from './types';
+
+export const WEB_CLIENT_VERSION = '1.4.0';
+
+const SESSION_COMMANDS = new Set([
+  'login',
+  'send_2fa',
+  'session_close',
+  'refresh',
+  'reconnect',
+  'toggle_privacy_mode',
+  'switch_display',
+  'flutter_key_event',
+  'enter_or_leave',
+  'input_key',
+  'input_string',
+  'send_chat',
+  'input_os_password',
+  'read_remote_dir',
+  'read_remote_empty_dirs_recursive_sync',
+  'send_files',
+  'send_local_files',
+  'confirm_override_file',
+  'remove_file',
+  'read_dir_to_remove_recursive',
+  'remove_all_empty_dirs',
+  'cancel_job',
+  'create_dir',
+  'rename_file',
+  'elevate_direct',
+  'elevate_with_logon',
+  'change_resolution',
+  'selected_sid',
+  'send_note',
+  'change_prefer_codec',
+  'toggle_virtual_display',
+  'custom_image_quality',
+  'custom-fps',
+  'lock_screen',
+  'ctrl_alt_del',
+  'send_mouse',
+  'restart',
+  'common',
+  'select_files',
+  'open_terminal',
+  'send_terminal_input',
+  'resize_terminal',
+  'close_terminal',
+  'image_quality',
+  'release_all',
+]);
+
+const SESSION_GETTERS = new Set([
+  'remember',
+  'image_quality',
+  'platform',
+  'login_method',
+  'conn_session_id',
+  'enable_trusted_devices',
+]);
+
+const DEFAULT_SESSION_OPTIONS: Record<string, string> = {
+  view_style: 'original',
+  scroll_style: 'scrollauto',
+  image_quality: 'balanced',
+  'codec-preference': 'auto',
+  custom_image_quality: '50',
+  'custom-fps': '30',
+};
+
+function parseJson(value: unknown): any {
+  if (typeof value !== 'string') return value;
+  try {
+    return JSON.parse(value);
+  } catch (_) {
+    return value;
+  }
+}
+
+function asObject(value: unknown): Record<string, any> {
+  const parsed = parseJson(value);
+  return parsed && typeof parsed === 'object' ? (parsed as Record<string, any>) : {};
+}
+
+function boolString(value: unknown): string {
+  return value === true || value === 'true' ? 'true' : 'false';
+}
+
+export class WebRuntime {
+  private current?: Session;
+  private pending?: SessionRequest;
+  private env: Record<string, string> = {};
+
+  constructor(
+    private store: ConfigStore,
+    private createSession: SessionFactory,
+    private events?: SessionEventSink
+  ) {}
+
+  get(name: string, arg = ''): string {
+    if (name === 'option') return this.store.get('option', arg);
+    if (name === 'options') return this.store.get('options', arg);
+    if (name === 'option:local' || name === 'option:flutter:local' ||
+        name === 'option:flutter:peer' || name === 'option:peer' ||
+        name === 'option:user:default') {
+      return this.store.get(name, arg);
+    }
+    if (name === 'option:session') return this.getSessionOption(arg);
+    if (name === 'option:toggle') {
+      const value = this.current?.handle('option:toggle', arg);
+      return typeof value === 'string' ? value : boolString(value);
+    }
+    if (name === 'image_quality') {
+      if (this.current) {
+        const value = this.current.handle('get_image_quality');
+        if (value !== undefined && value !== '') return String(value);
+      }
+      return this.getSessionOption('image-quality') || 'balanced';
+    }
+    if (SESSION_GETTERS.has(name)) {
+      if (!this.current) return '';
+      const value = this.current.handle(name, arg);
+      if (name === 'remember' || name === 'enable_trusted_devices') {
+        return boolString(value);
+      }
+      return value === undefined || value === null ? '' : String(value);
+    }
+    switch (name) {
+      case 'get_image_quality':
+        return this.current ? String(this.current.handle('get_image_quality') ?? '') : '';
+      case 'app-name':
+        return 'RustDesk';
+      case 'version':
+        return WEB_CLIENT_VERSION;
+      case 'build_date':
+        return '';
+      case 'langs':
+        return '{}';
+      case 'my_id':
+        return this.store.rawGet('my-id') || 'WebClient';
+      case 'my_name':
+        return this.store.rawGet('my-name') || 'Web Client';
+      case 'uuid':
+        return this.stableUuid();
+      case 'fav':
+        return this.store.rawGet('fav') || '[]';
+      case 'api_server':
+        return this.store.rawGet('api-server') || '';
+      case 'audit_server':
+        return '';
+      case 'get_version_number':
+        return String(versionToNumber(arg));
+      case 'is_using_public_server':
+        return boolString(!this.store.rawGet('custom-rendezvous-server'));
+      case 'envvar':
+        return this.env[arg] ?? '';
+      case 'peer_exists':
+        return boolString(false);
+      case 'peer_has_password':
+        return 'false';
+      case 'load_recent_peers':
+      case 'load_fav_peers':
+        return '';
+      case 'load_recent_peers_sync':
+        return JSON.stringify({ peers: '[]' });
+      case 'main_display':
+        return this.mainDisplay();
+      case 'screen_info':
+        return this.screenInfo();
+      case 'translate': {
+        const data = asObject(arg);
+        return typeof data.text === 'string' ? data.text : '';
+      }
+      case 'alternative_codecs':
+        return JSON.stringify({
+          vp8: true,
+          vp9: true,
+          av1: false,
+          h264: false,
+          h265: false,
+        });
+      case 'get_conn_status':
+        return JSON.stringify({ status_num: this.current ? 10 : 0 });
+      case 'conn_session_id':
+        return this.current ? String(this.current.handle('conn_session_id') ?? '') : '';
+      case 'last_audit_note':
+      case 'audit_guid':
+      case 'selected_sid':
+        return '';
+      case 'resolve_avatar_url':
+        return arg;
+      default:
+        return '';
+    }
+  }
+
+  set(name: string, value?: unknown, _userInitiated = false): unknown {
+    if (
+      name === 'option:local' ||
+      name === 'option:flutter:local' ||
+      name === 'option:flutter:peer' ||
+      name === 'option:peer' ||
+      name === 'option:user:default'
+    ) {
+      this.store.set(name, value === undefined ? '' : String(value));
+      return '';
+    }
+    if (name === 'option:session') {
+      this.store.set(name, value === undefined ? '' : String(value));
+      const setting = asObject(value);
+      if (this.current) this.current.handle('option:session', setting);
+      return '';
+    }
+    if (name === 'option' || name === 'options') {
+      this.store.set(name, value === undefined ? '' : String(value));
+      return '';
+    }
+    if (name === 'option:toggle') {
+      return this.requireSession(name).handle(name, value);
+    }
+    if (name === 'envvar') {
+      const data = asObject(value);
+      if (typeof data.name === 'string') this.env[data.name] = String(data.value ?? '');
+      return '';
+    }
+    if (name === 'session_add_sync') return this.addSession(value);
+    if (name === 'session_start') {
+      this.startSession(value);
+      return '';
+    }
+    if (name === 'session_close') {
+      this.closeSession();
+      return '';
+    }
+    if (name === 'query_onlines' || name === 'select_files' && !this.current) {
+      if (name === 'query_onlines') return '';
+    }
+    if (SESSION_COMMANDS.has(name)) {
+      return this.requireSession(name).handle(name, value);
+    }
+    if (name === 'query_onlines') return '';
+    throw new Error(`Unsupported Web command: ${name}`);
+  }
+
+  releaseAll(): void {
+    if (!this.current) return;
+    try {
+      this.current.handle('release_all');
+    } catch (error) {
+      console.warn('Failed to release held input', error);
+    }
+  }
+
+  private getSessionOption(arg: string): string {
+    const value = this.store.get('option:session', arg);
+    if (value !== '') return value;
+    const userDefault = this.store.get('option:user:default', arg);
+    if (userDefault !== '') return userDefault;
+    return DEFAULT_SESSION_OPTIONS[arg] ?? '';
+  }
+
+  private stableUuid(): string {
+    const existing = this.store.rawGet('uuid');
+    if (existing) return existing;
+    let uuid = '';
+    try {
+      const cryptoObject = (globalThis as any).crypto;
+      if (cryptoObject && typeof cryptoObject.randomUUID === 'function') {
+        uuid = cryptoObject.randomUUID();
+      }
+    } catch (_) {
+      // Fall through to a deterministic-enough value for environments without
+      // the Web Crypto UUID helper.
+    }
+    if (!uuid) uuid = `web-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    try {
+      this.store.rawSet('uuid', uuid);
+    } catch (_) {
+      // UUID persistence is a convenience; failure must not break a session.
+    }
+    return uuid;
+  }
+
+  private mainDisplay(): string {
+    const screenObject = (globalThis as any).screen;
+    const width = screenObject?.availWidth ?? 0;
+    const height = screenObject?.availHeight ?? 0;
+    const scaleFactor = (globalThis as any).devicePixelRatio ?? 1;
+    return JSON.stringify({ w: width, h: height, scaleFactor });
+  }
+
+  private screenInfo(): string {
+    const screenObject = (globalThis as any).screen;
+    const win = (globalThis as any).window;
+    const scaleFactor = (globalThis as any).devicePixelRatio ?? 1;
+    const left = win?.screenX ?? 0;
+    const top = win?.screenY ?? 0;
+    return JSON.stringify({
+      frame: {
+        l: left,
+        t: top,
+        r: left + (win?.innerWidth ?? 0),
+        b: top + (win?.innerHeight ?? 0),
+      },
+      visibleFrame: {
+        l: screenObject?.availLeft ?? 0,
+        t: screenObject?.availTop ?? 0,
+        r: (screenObject?.availLeft ?? 0) + (screenObject?.availWidth ?? 0),
+        b: (screenObject?.availTop ?? 0) + (screenObject?.availHeight ?? 0),
+      },
+      scaleFactor,
+    });
+  }
+
+  private addSession(value: unknown): string {
+    const data = asObject(value);
+    const id = data.id === undefined || data.id === null ? '' : String(data.id);
+    if (!id) return 'No id found in session data';
+    if (data.isViewCamera || data.isPortForward || data.isRdp) {
+      return 'Unsupported connection type on the web client';
+    }
+    if (this.current) {
+      this.current.close();
+      this.current = undefined;
+    }
+    let kind: SessionKind = 'desktop';
+    if (data.isTerminal) kind = 'terminal';
+    else if (data.isFileTransfer) kind = 'file';
+    const request: SessionRequest = {
+      peerId: id,
+      kind,
+      password: data.password == null ? '' : String(data.password),
+      loginMethod: data.login_method == null ? '' : String(data.login_method),
+    };
+    if (data.conn_token) request.connToken = String(data.conn_token);
+    if (data.switch_uuid) request.switchUuid = String(data.switch_uuid);
+    if (data.force_relay !== undefined) request.forceRelay = Boolean(data.force_relay);
+    this.pending = request;
+    return '';
+  }
+
+  private startSession(value: unknown): void {
+    const data = asObject(value);
+    if (!this.pending) throw new Error('No pending Web session; call session_add_sync first');
+    if (data.id !== undefined && String(data.id) !== this.pending.peerId) {
+      throw new Error(`No pending Web session for ${String(data.id)}`);
+    }
+    if (!this.current) {
+      let session: Session;
+      try {
+        session = this.createSession({ ...this.pending });
+      } catch (error) {
+        this.reportError(error);
+        throw error;
+      }
+      this.current = session;
+    }
+    const session = this.current;
+    let started: Promise<void>;
+    try {
+      started = Promise.resolve(session.start({ ...this.pending }));
+    } catch (error) {
+      this.reportError(error);
+      throw error;
+    }
+    started.catch((error) => {
+      const message = error instanceof Error ? error.message : String(error);
+      if (message !== 'stale session') console.warn(`Web session failed: ${message}`);
+    });
+  }
+
+  private closeSession(): void {
+    if (this.current) {
+      try {
+        this.current.close();
+      } finally {
+        this.current = undefined;
+      }
+    }
+    this.pending = undefined;
+  }
+
+  private requireSession(command: string): Session {
+    if (!this.current) {
+      throw new Error(`No active Web session for command: ${command}`);
+    }
+    return this.current;
+  }
+
+  private reportError(error: unknown): void {
+    const text = error instanceof Error ? error.message : String(error);
+    this.events?.emit('msgbox', {
+      type: 'error',
+      title: 'Connection Error',
+      text,
+      link: '',
+      hasRetry: '',
+    });
+  }
+
+  /** Resolve the current non-secret server endpoints (used by tests and tools). */
+  endpoints(): ReturnType<typeof serverEndpoints> {
+    return serverEndpoints(this.store);
+  }
+}

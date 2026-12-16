@@ -1,0 +1,121 @@
+import { ConfigStore } from './config';
+import { WebRuntime } from './runtime';
+import { MemoryStorage } from './test_storage';
+import { Session, SessionRequest, SessionState } from './types';
+
+class FakeSession implements Session {
+  state: SessionState = 'idle';
+  requests: SessionRequest[] = [];
+  commands: Array<[string, unknown]> = [];
+  closed = 0;
+  async start(request: SessionRequest): Promise<void> {
+    this.requests.push(request);
+    this.state = 'ready';
+  }
+  handle(command: string, value?: unknown): unknown {
+    this.commands.push([command, value]);
+    if (command === 'option:toggle') return Boolean(value);
+    if (command === 'get_image_quality') return 'balanced';
+    if (command === 'remember') return false;
+    return '';
+  }
+  close(): void {
+    this.closed++;
+    this.state = 'closed';
+  }
+}
+
+function makeStore(): ConfigStore {
+  return new ConfigStore(new MemoryStorage(), new MemoryStorage());
+}
+
+test('unknown commands fail explicitly instead of becoming silent no-ops', () => {
+  const runtime = new WebRuntime(makeStore(), () => {
+    throw new Error('no session');
+  });
+  expect(() => runtime.set('not-a-command')).toThrow(
+    'Unsupported Web command: not-a-command'
+  );
+});
+
+test('session commands before a session exists name the missing command', () => {
+  const runtime = new WebRuntime(makeStore(), () => {
+    throw new Error('no session');
+  });
+  expect(() => runtime.set('login', '{}')).toThrow(
+    'No active Web session for command: login'
+  );
+  expect(runtime.get('remember')).toBe('');
+});
+
+test('session_add_sync and session_start create a desktop request and route commands', async () => {
+  const session = new FakeSession();
+  let factoryCalls = 0;
+  const runtime = new WebRuntime(makeStore(), (request) => {
+    factoryCalls++;
+    expect(request).toEqual({
+      peerId: '123456789',
+      kind: 'desktop',
+      password: 'secret',
+      loginMethod: '',
+    });
+    return session;
+  });
+  expect(
+    runtime.set(
+      'session_add_sync',
+      JSON.stringify({
+        id: '123456789',
+        password: 'secret',
+        is_shared_password: false,
+        login_method: '',
+        isFileTransfer: false,
+        isViewCamera: false,
+        isTerminal: false,
+      })
+    )
+  ).toBe('');
+  expect(factoryCalls).toBe(0);
+  runtime.set('session_start', JSON.stringify({ id: '123456789' }));
+  await Promise.resolve();
+  expect(factoryCalls).toBe(1);
+  expect(session.requests).toHaveLength(1);
+  expect(runtime.set('login', '{}')).toBe('');
+  expect(session.commands).toEqual([['login', '{}']]);
+  runtime.set('session_close');
+  expect(session.closed).toBe(1);
+  expect(runtime.get('remember')).toBe('');
+});
+
+test('file and terminal sessions use their respective connection kinds', async () => {
+  const kinds: string[] = [];
+  const runtime = new WebRuntime(makeStore(), (request) => {
+    kinds.push(request.kind);
+    return new FakeSession();
+  });
+  runtime.set(
+    'session_add_sync',
+    JSON.stringify({ id: '111', isFileTransfer: true, isTerminal: false })
+  );
+  runtime.set('session_start', JSON.stringify({ id: '111' }));
+  await Promise.resolve();
+  runtime.set('session_close');
+  runtime.set(
+    'session_add_sync',
+    JSON.stringify({ id: '222', isFileTransfer: false, isTerminal: true })
+  );
+  runtime.set('session_start', JSON.stringify({ id: '222' }));
+  await Promise.resolve();
+  expect(kinds).toEqual(['file', 'terminal']);
+});
+
+test('session options persist in session storage and session-only values fall back', () => {
+  const runtime = new WebRuntime(makeStore(), () => new FakeSession());
+  expect(runtime.get('option:session', 'view_style')).toBe('original');
+  runtime.set(
+    'option:session',
+    JSON.stringify({ name: 'view_style', value: 'stretch' })
+  );
+  expect(runtime.get('option:session', 'view_style')).toBe('stretch');
+  expect(runtime.get('option:local', 'view_style')).toBe('');
+});
