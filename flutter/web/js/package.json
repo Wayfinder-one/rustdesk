@@ -2,7 +2,7 @@
   "name": "rustdesk-web-core",
   "private": true,
   "scripts": {
-    "generate:proto": "node scripts/generate_proto.mjs",
+    "generate:proto": "node scripts/generate_proto.mjs && node scripts/generate_langs.mjs",
     "pretest": "npm run generate:proto",
     "test": "jest",
     "typecheck": "tsc --noEmit",

@@ -119,3 +119,32 @@ test('session options persist in session storage and session-only values fall ba
   expect(runtime.get('option:session', 'view_style')).toBe('stretch');
   expect(runtime.get('option:local', 'view_style')).toBe('');
 });
+
+
+test('langs and translate use the generated language tables and saved option', () => {
+  const store = makeStore();
+  const runtime = new WebRuntime(store, () => new FakeSession());
+  const langs = JSON.parse(runtime.get('langs'));
+  expect(langs).toContainEqual(['zh-cn', '简体中文 (zh-cn)']);
+  expect(langs).toContainEqual(['en', 'English (en)']);
+  expect(
+    runtime.get(
+      'translate',
+      JSON.stringify({ locale: 'zh-CN', text: 'Status' })
+    )
+  ).toBe('状态');
+  store.set('option:local', JSON.stringify({ name: 'lang', value: 'zh-cn' }));
+  expect(
+    runtime.get(
+      'translate',
+      JSON.stringify({ locale: 'en-US', text: 'empty_recent_tip' })
+    )
+  ).toBe('无最近会话，是时候开始新会话了！');
+  expect(
+    runtime.get('translate', JSON.stringify({ locale: 'en-US', text: 'Status' }))
+  ).toBe('状态');
+  store.set('option:local', JSON.stringify({ name: 'lang', value: '' }));
+  expect(
+    runtime.get('translate', JSON.stringify({ locale: 'en-US', text: 'Status' }))
+  ).toBe('Status');
+});

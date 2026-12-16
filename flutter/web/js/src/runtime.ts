@@ -1,4 +1,5 @@
 import { openTerminalPage, TerminalLaunchCredentials } from './bootstrap';
+import { availableLanguages, translateText } from './i18n';
 import { ConfigStore, serverEndpoints } from './config';
 import {
   Session,
@@ -150,7 +151,7 @@ export class WebRuntime {
       case 'build_date':
         return '';
       case 'langs':
-        return '{}';
+        return JSON.stringify(availableLanguages());
       case 'my_id':
         return this.store.rawGet('my-id') || 'WebClient';
       case 'my_name':
@@ -184,7 +185,9 @@ export class WebRuntime {
         return this.screenInfo();
       case 'translate': {
         const data = asObject(arg);
-        return typeof data.text === 'string' ? data.text : '';
+        const text = typeof data.text === 'string' ? data.text : '';
+        const locale = typeof data.locale === 'string' ? data.locale : '';
+        return translateText(text, this.store.get('option:local', 'lang'), locale);
       }
       case 'alternative_codecs':
         return JSON.stringify({

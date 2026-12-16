@@ -62,6 +62,7 @@ flutter/web/js/dist/
 flutter/web/.yarn/
 flutter/web/js/src/message.ts
 flutter/web/js/src/rendezvous.ts
+flutter/web/js/src/langs.ts
 flutter/web/build/
 flutter/build/
 # libdrmtap is cloned at build time by build.py (not a submodule)
