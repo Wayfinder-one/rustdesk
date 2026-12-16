@@ -700,7 +700,8 @@ class RustdeskImpl {
       required String path,
       required bool showHidden,
       dynamic hint}) {
-    throw UnimplementedError("sessionReadLocalDirSync");
+    // Browsers have no host filesystem; expose an empty root instead.
+    return Future.value(jsonEncode({'id': 0, 'path': '', 'entries': []}));
   }
 
   Future<String> sessionGetPlatform(
@@ -714,7 +715,7 @@ class RustdeskImpl {
 
   Future<void> sessionLoadLastTransferJobs(
       {required UuidValue sessionId, dynamic hint}) {
-    throw UnimplementedError("sessionLoadLastTransferJobs");
+    return Future.value();
   }
 
   Future<void> sessionAddJob(
@@ -726,7 +727,7 @@ class RustdeskImpl {
       required bool includeHidden,
       required bool isRemote,
       dynamic hint}) {
-    throw UnimplementedError("sessionAddJob");
+    return Future.value();
   }
 
   Future<void> sessionResumeJob(
@@ -734,7 +735,7 @@ class RustdeskImpl {
       required int actId,
       required bool isRemote,
       dynamic hint}) {
-    throw UnimplementedError("sessionResumeJob");
+    return Future.error(UnsupportedError('浏览器会话不支持跨页面续传'));
   }
 
   Future<void> sessionElevateDirect(
@@ -1874,7 +1875,11 @@ class RustdeskImpl {
       required String path,
       required bool includeHidden,
       dynamic hint}) {
-    throw UnimplementedError("sessionReadLocalEmptyDirsRecursiveSync");
+    final result = js.context.callMethod('getByName', [
+      'local_empty_dirs',
+      jsonEncode({'path': path, 'include_hidden': includeHidden})
+    ]);
+    return Future.value(result is String && result.isNotEmpty ? result : '[]');
   }
 
   Future<void> sessionReadRemoteEmptyDirsRecursiveSync(
@@ -1882,7 +1887,10 @@ class RustdeskImpl {
       required String path,
       required bool includeHidden,
       dynamic hint}) {
-    throw UnimplementedError("sessionReadRemoteEmptyDirsRecursiveSync");
+    return Future(() => js.context.callMethod('setByName', [
+          'read_remote_empty_dirs_recursive_sync',
+          jsonEncode({'path': path, 'include_hidden': includeHidden})
+        ]));
   }
 
   Future<void> sessionRenameFile(
@@ -1905,11 +1913,13 @@ class RustdeskImpl {
 
   Future<void> sessionSelectFiles(
       {required UuidValue sessionId, dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', ['select_files']));
+    return Future(
+        () => js.context.callMethod('setByName', ['select_files', false]));
   }
 
   String? sessionGetConnToken({required UuidValue sessionId, dynamic hint}) {
-    throw UnimplementedError("sessionGetConnToken");
+    final token = js.context.callMethod('getByName', ['common', 'conn_token']);
+    return token is String && token.isNotEmpty ? token : null;
   }
 
   String mainGetPrinterNames({dynamic hint}) {
@@ -1965,7 +1975,8 @@ class RustdeskImpl {
     if (key == 'login_method') {
       return js.context.callMethod('getByName', ['login_method']);
     }
-    throw UnimplementedError("sessionGetCommonSync");
+    final value = js.context.callMethod('getByName', ['common', key]);
+    return value is String && value.isNotEmpty ? value : null;
   }
 
   Future<void> sessionTakeScreenshot(
