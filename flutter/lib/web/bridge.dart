@@ -1141,7 +1141,8 @@ class RustdeskImpl {
   }
 
   Future<void> mainLoadLanPeers({dynamic hint}) {
-    throw UnimplementedError("mainLoadLanPeers");
+    // Browsers cannot perform local-network discovery; nothing to load.
+    return Future.value();
   }
 
   Future<void> mainRemoveDiscovered({required String id, dynamic hint}) {
