@@ -1,4 +1,9 @@
-import { ConfigStore, normalizeServerPublicKey, serverEndpoints } from './config';
+import {
+  ConfigStore,
+  normalizeServerPublicKey,
+  sanitizeWebDefaults,
+  serverEndpoints,
+} from './config';
 import { MemoryStorage } from './test_storage';
 
 const VALID_KEY = Buffer.from(Array.from({ length: 32 }, (_, i) => i + 1)).toString(
@@ -82,7 +87,7 @@ test('server endpoints honor legacy raw keys written by the Flutter settings dia
   store.rawSet('relay-server', 'relay.example.com');
   expect(serverEndpoints(store)).toEqual({
     idWs: 'wss://rd.example.com/ws/id',
-    relayWs: 'wss://rd.example.com/ws/relay',
+    relayWs: 'wss://relay.example.com/ws/relay',
     key: VALID_KEY,
   });
   store.rawSet('websocket-relay-url', 'wss://relay.example.com/ws/relay');
@@ -128,4 +133,53 @@ test('missing server or key is rejected and unknown config scopes fail', () => {
   expect(() => store.set('option:unknown', JSON.stringify({ name: 'x', value: 'y' }))).toThrow(
     'Unsupported config command: option:unknown'
   );
+});
+
+
+test('deployment defaults fill missing server settings but explicit stored values win', () => {
+  const defaults = sanitizeWebDefaults({
+    'custom-rendezvous-server': ' yuansu.xyz ',
+    'relay-server': 'yuansu.xyz',
+    key: ` ${VALID_KEY} `,
+    password: 'ignored',
+  });
+  expect(defaults).toEqual({
+    'custom-rendezvous-server': 'yuansu.xyz',
+    'relay-server': 'yuansu.xyz',
+    key: VALID_KEY,
+  });
+  const store = new ConfigStore(new MemoryStorage(), new MemoryStorage(), defaults);
+  expect(JSON.parse(store.get('options'))).toEqual(defaults);
+  expect(serverEndpoints(store)).toEqual({
+    idWs: 'wss://yuansu.xyz/ws/id',
+    relayWs: 'wss://yuansu.xyz/ws/relay',
+    key: VALID_KEY,
+  });
+  store.rawSet('custom-rendezvous-server', 'other.example.com');
+  store.rawSet('key', '');
+  expect(store.get('option', 'custom-rendezvous-server')).toBe('other.example.com');
+  expect(store.get('option', 'key')).toBe('');
+  expect(() => serverEndpoints(store)).toThrow(
+    'RustDesk server and public key are required'
+  );
+});
+
+test('native RustDesk server ports are normalized for the WebSocket reverse proxy', () => {
+  const store = new ConfigStore(new MemoryStorage(), new MemoryStorage());
+  store.rawSet('custom-rendezvous-server', 'yuansu.xyz:21116');
+  store.rawSet('relay-server', 'yuansu.xyz:21117');
+  store.rawSet('key', VALID_KEY);
+  expect(serverEndpoints(store)).toEqual({
+    idWs: 'wss://yuansu.xyz/ws/id',
+    relayWs: 'wss://yuansu.xyz/ws/relay',
+    key: VALID_KEY,
+  });
+  // Custom reverse-proxy ports must be preserved.
+  store.rawSet('custom-rendezvous-server', 'localhost:8443');
+  store.rawSet('relay-server', 'relay.example.com:9443');
+  expect(serverEndpoints(store)).toEqual({
+    idWs: 'wss://localhost:8443/ws/id',
+    relayWs: 'wss://relay.example.com:9443/ws/relay',
+    key: VALID_KEY,
+  });
 });

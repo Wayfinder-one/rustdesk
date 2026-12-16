@@ -4,6 +4,32 @@ export interface ServerEndpoints {
   key: string;
 }
 
+export type WebDeploymentDefaults = Partial<
+  Record<'custom-rendezvous-server' | 'relay-server' | 'key', string>
+>;
+
+const WEB_DEFAULTS_KEYS = [
+  'custom-rendezvous-server',
+  'relay-server',
+  'key',
+] as const;
+
+/**
+ * Read deployment defaults injected before the Web core script. Only the
+ * rendezvous server, relay server and server public key can be defaulted.
+ */
+export function sanitizeWebDefaults(value: unknown): WebDeploymentDefaults {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const result: WebDeploymentDefaults = {};
+  for (const key of WEB_DEFAULTS_KEYS) {
+    const raw = (value as Record<string, unknown>)[key];
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (trimmed !== '') result[key] = trimmed;
+  }
+  return result;
+}
+
 const SERVER_PUBLIC_KEY_BYTES = 32;
 
 const SENSITIVE_OPTION_NAMES = new Set([
@@ -52,7 +78,11 @@ const SCOPE_STORAGE: Record<string, 'local' | 'session'> = {
 };
 
 export class ConfigStore {
-  constructor(private local: Storage, private session: Storage) {}
+  constructor(
+    private local: Storage,
+    private session: Storage,
+    private defaults: WebDeploymentDefaults = {}
+  ) {}
 
   private storageFor(name: string): Storage {
     const scope = SCOPE_STORAGE[name];
@@ -83,7 +113,9 @@ export class ConfigStore {
   }
 
   rawGet(key: string): string {
-    return this.local.getItem(key) ?? '';
+    const stored = this.local.getItem(key);
+    if (stored !== null) return stored;
+    return this.defaults[key as keyof WebDeploymentDefaults] ?? '';
   }
 
   rawSet(key: string, value: string): void {
@@ -200,6 +232,25 @@ function readServerSetting(store: ConfigStore, name: string): string {
   return store.rawGet(name).trim();
 }
 
+const NATIVE_RENDEZVOUS_PORTS = new Set(['21116', '21117', '21118', '21119']);
+
+/**
+ * Users often copy native RustDesk addresses such as `host:21116` into the
+ * Web settings. WebSocket traffic goes through the same origin's /ws paths, so
+ * the hbbs/hbbr ports are stripped while custom reverse-proxy ports stay.
+ */
+function stripNativeRendezvousPort(host: string): string {
+  const match = /^(.*):(\d+)$/.exec(host);
+  if (match && NATIVE_RENDEZVOUS_PORTS.has(match[2])) return match[1];
+  return host;
+}
+
+function webSocketEndpoint(setting: string, path: string): string {
+  const value = setting.trim().replace(/\/+$/, '');
+  if (/^wss?:\/\//i.test(value)) return value;
+  return `wss://${stripNativeRendezvousPort(value)}${path}`;
+}
+
 export function serverEndpoints(store: ConfigStore): ServerEndpoints {
   const host = readServerSetting(store, 'custom-rendezvous-server');
   const rawKey = readServerSetting(store, 'key');
@@ -207,12 +258,16 @@ export function serverEndpoints(store: ConfigStore): ServerEndpoints {
     throw new Error('RustDesk server and public key are required');
   }
   const key = normalizeServerPublicKey(rawKey);
-  const normalisedHost = host.replace(/\/+$/, '');
+  const normalisedHost = stripNativeRendezvousPort(host.replace(/\/+$/, ''));
   const idWs = readServerSetting(store, 'websocket-id-url');
-  const relayWs = readServerSetting(store, 'websocket-relay-url');
+  const relayServer = readServerSetting(store, 'relay-server');
+  const relayWs =
+    readServerSetting(store, 'websocket-relay-url') ||
+    (relayServer ? webSocketEndpoint(relayServer, '/ws/relay') : '') ||
+    `wss://${normalisedHost}/ws/relay`;
   const result: ServerEndpoints = {
     idWs: idWs || `wss://${normalisedHost}/ws/id`,
-    relayWs: relayWs || `wss://${normalisedHost}/ws/relay`,
+    relayWs,
     key,
   };
   for (const url of [result.idWs, result.relayWs]) {

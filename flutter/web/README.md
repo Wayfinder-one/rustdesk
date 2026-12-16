@@ -167,21 +167,24 @@ in browser `localStorage`, never in a cookie or the URL. Two equivalent paths ar
 | Setting | Raw key (settings dialog) | Scoped override | Meaning | Example |
 | --- | --- | --- | --- | --- |
 | ID server host | `custom-rendezvous-server` | `option:local:custom-rendezvous-server` | hbbs public host name, without scheme or path | `rd.example.com` |
+| Relay server host | `relay-server` | `option:local:relay-server` | Optional hbbr host for `/ws/relay`; defaults to the ID host | `rd.example.com` |
 | Server public key | `key` | `option:local:key` | Pinned Ed25519 public key (base64; padding optional) | `YOUR_SERVER_PUBLIC_KEY` |
 | ID socket URL | `websocket-id-url` | `option:local:websocket-id-url` | Optional full WSS URL override | `wss://rd.example.com/ws/id` |
 | Relay socket URL | `websocket-relay-url` | `option:local:websocket-relay-url` | Optional full WSS URL override | `wss://rd.example.com/ws/relay` |
 
-In the app, open **Settings → Network → ID/Relay Server**. Enter the custom rendezvous server host
-in **ID Server** (`rd.example.com`) and the server public key in **Key**
-(`YOUR_SERVER_PUBLIC_KEY`), then save. The **Relay Server** field is hidden and ignored on the web
-target: the browser always relays through hbbr at `/ws/relay`, so there is no direct relay address
-to enter. Passwords are never stored with these settings.
+In the app, open **Settings → Network → ID/Relay Server**. Enter the ID server host in
+**ID Server** (`rd.example.com`), the relay host in **Relay Server** (optional; leave empty to use
+the ID host) and the server public key in **Key** (`YOUR_SERVER_PUBLIC_KEY`), then save. The Key
+field is masked on the Web target. Native RustDesk ports copied into these fields (`:21116`,
+`:21117`, `:21118`, `:21119`) are normalized away for WebSocket URL construction because the
+browser reaches hbbs/hbbr through `/ws/id` and `/ws/relay` on the page origin; custom ports such as
+`:8443` or `:9443` are preserved. Passwords are never stored with these settings.
 
-With defaults, the endpoints derived from the host are:
+With no explicit `websocket-*` URL overrides, the endpoints are:
 
 ```text
-ID/rendezvous:  wss://<custom-rendezvous-server>/ws/id
-relay:          wss://<custom-rendezvous-server>/ws/relay
+ID/rendezvous:  wss://<ID host>/ws/id
+relay:          wss://<Relay host>/ws/relay   (or wss://<ID host>/ws/relay if Relay is empty)
 ```
 
 `websocket-id-url` and `websocket-relay-url` are optional full-URL overrides for deployments where
@@ -197,17 +200,33 @@ localStorage.setItem('option:local:websocket-id-url', 'wss://rd.example.com/ws/i
 localStorage.setItem('option:local:websocket-relay-url', 'wss://rd.example.com/ws/relay');
 ```
 
-When the settings dialog is used, those values are written as `custom-rendezvous-server` and `key`
-raw keys; deployment tooling can instead preconfigure the scoped equivalents:
+When the settings dialog is used, those values are written as `custom-rendezvous-server`,
+`relay-server` and `key` raw keys; deployment tooling can instead preconfigure the scoped
+equivalents or provide deployment defaults.
 
-```js
-localStorage.setItem('option:local:custom-rendezvous-server', 'rd.example.com');
-localStorage.setItem('option:local:key', 'YOUR_SERVER_PUBLIC_KEY');
+### Deployment defaults (prefilled server settings)
+
+A deployment can prefill **ID Server**, **Relay Server** and **Key** for every first-time visitor
+without committing the values to this repository. Define `window.__RUSTDESK_WEB_DEFAULTS__` in the
+deployed `index.html` **before** the `/js/dist/index.js` module script:
+
+```html
+<script>
+  window.__RUSTDESK_WEB_DEFAULTS__ = {
+    "custom-rendezvous-server": "rd.example.com",
+    "relay-server": "rd.example.com",
+    "key": "YOUR_SERVER_PUBLIC_KEY"
+  };
+</script>
 ```
 
-Remove the two URL override items to fall back to the defaults. The server public key is public
-configuration and may be injected by deployment tooling, but it must never be a real server
-private key or a user password in this repository.
+Defaults are read only when the browser has no explicitly saved value for that key; a value saved
+by the settings dialog (including an empty string) overrides the default. The key field stays
+masked on the Web target. The server public key is public configuration and may be injected by
+deployment tooling, but it must never be a real server private key or a user password in this
+repository.
+
+Remove the two URL override items to fall back to the defaults.
 
 ## HTTPS/WSS reverse proxy (Nginx)
 

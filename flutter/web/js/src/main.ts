@@ -1,11 +1,15 @@
 import { initTerminalBootstrap } from './bootstrap';
-import { ConfigStore } from './config';
+import { ConfigStore, sanitizeWebDefaults } from './config';
 import { DartEventDispatcher, installBridge } from './bridge';
 import { WebRuntime } from './runtime';
 import { RustDeskSession } from './session';
 import { installShortcutMatcher } from './shortcut_matcher';
 
-const store = new ConfigStore(window.localStorage, window.sessionStorage);
+const store = new ConfigStore(
+  window.localStorage,
+  window.sessionStorage,
+  sanitizeWebDefaults((window as any).__RUSTDESK_WEB_DEFAULTS__)
+);
 const dispatcher = new DartEventDispatcher();
 const runtime = new WebRuntime(
   store,

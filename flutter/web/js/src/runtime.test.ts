@@ -148,3 +148,10 @@ test('langs and translate use the generated language tables and saved option', (
     runtime.get('translate', JSON.stringify({ locale: 'en-US', text: 'Status' }))
   ).toBe('Status');
 });
+
+
+test('cursor updates and resets are accepted instead of throwing bridge errors', () => {
+  const runtime = new WebRuntime(makeStore(), () => new FakeSession());
+  expect(runtime.set('cursor', 'auto')).toBe('');
+  expect(runtime.set('cursor', JSON.stringify({ url: 'default', hotx: 0, hoty: 0 }))).toBe('');
+});

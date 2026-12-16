@@ -251,6 +251,9 @@ export class WebRuntime {
       return '';
     }
     if (name === 'query_onlines') return '';
+    // Native cursor updates are cosmetic on the Web; accept them so cursor
+    // changes/resets do not surface as uncaught bridge errors.
+    if (name === 'cursor') return '';
     if (name === 'open_terminal_page') return this.openTerminalTab(value);
     if (SESSION_COMMANDS.has(name)) {
       return this.requireSession(name).handle(name, value);

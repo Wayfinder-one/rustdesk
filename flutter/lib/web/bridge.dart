@@ -1946,10 +1946,27 @@ class RustdeskImpl {
   String mainGetCommonSync({required String key, dynamic hint}) {
     const prefix = 'resolve-api-server:';
     if (key.startsWith(prefix)) {
-      return js.context
-          .callMethod('getByName', ['api_server', key.substring(prefix.length)]);
+      try {
+        final args = jsonDecode(key.substring(prefix.length));
+        if (args is! List ||
+            args.length != 2 ||
+            args[0] is! String ||
+            args[1] is! String) {
+          return jsonEncode({'error': 'Invalid API server preview arguments'});
+        }
+        var api = (args[0] as String).trim();
+        if (api.endsWith('/')) {
+          api = api.substring(0, api.length - 1);
+        }
+        // The Web client has no native API-server discovery. Returning the
+        // explicit value (or an empty URL) keeps the settings preview valid
+        // instead of passing an empty string to jsonDecode.
+        return jsonEncode({'url': api});
+      } catch (error) {
+        return jsonEncode({'error': error.toString()});
+      }
     }
-    throw UnimplementedError("mainGetCommonSync");
+    return '';
   }
 
   Future<void> mainSetCommon(
