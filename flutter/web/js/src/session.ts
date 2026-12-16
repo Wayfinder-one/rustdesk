@@ -40,6 +40,7 @@ import {
   SessionState,
   TransferRequest,
   WebKeyEvent,
+  versionToNumber,
 } from './types';
 
 const CONNECT_TIMEOUT_MS = 15000;
@@ -546,6 +547,10 @@ export class RustDeskSession {
       this.handleVideoFrame(message.video_frame);
       return;
     }
+    if (message.multi_clipboards) {
+      this.handleMultiClipboards(message.multi_clipboards);
+      return;
+    }
     if (message.clipboard) {
       this.handleClipboard(message.clipboard);
       return;
@@ -948,13 +953,30 @@ export class RustDeskSession {
     const value = !this.toggles.get(name);
     this.toggles.set(name, value);
     if (name === 'view-only') {
-      this.sendOptionMessage({
-        disable_keyboard: value ? 2 : 0,
-        disable_clipboard: value ? 2 : 0,
-        show_remote_cursor: value ? 2 : 0,
-        enable_file_transfer: value ? 1 : 0,
-        lock_after_session_end: value ? 1 : 0,
-      });
+      if (value) {
+        this.sendOptionMessage({
+          disable_keyboard: 2,
+          disable_clipboard: 2,
+          show_remote_cursor: 2,
+          enable_file_transfer: 1,
+          lock_after_session_end: 1,
+        });
+      } else {
+        const disableClipboard =
+          this.toggles.get('disable-clipboard') === true ||
+          this.storeFlag('disable-clipboard');
+        this.sendOptionMessage({
+          disable_keyboard: 1,
+          disable_clipboard: disableClipboard ? 2 : 1,
+          show_remote_cursor: this.toggles.get('show-remote-cursor') ? 2 : 1,
+          enable_file_transfer: this.toggles.get('enable-file-copy-paste') ? 2 : 1,
+          lock_after_session_end: this.toggles.get('lock-after-session-end') ? 2 : 1,
+        });
+        if (this.toggles.get('show-my-cursor') === true) {
+          this.toggles.set('show-my-cursor', false);
+          this.sendOptionMessage({ show_my_cursor: 1 });
+        }
+      }
       return value;
     }
     if (name === 'block-input') {
@@ -1240,6 +1262,21 @@ export class RustDeskSession {
   }
 
   private handlePeerInfo(peerInfo: PeerInfo): void {
+    if (this.request?.kind === 'terminal' && peerInfo.features?.terminal !== true) {
+      if (versionToNumber(peerInfo.version || '') < versionToNumber('1.4.1')) {
+        this.reportFeatureError(
+          'Remote terminal not supported',
+          'Remote terminal is not supported by the remote side. Please upgrade to version 1.4.1 or higher.'
+        );
+      } else {
+        this.reportFeatureError(
+          'Remote terminal not supported',
+          'Remote terminal is not supported by the remote side.'
+        );
+      }
+      this.close();
+      return;
+    }
     this.peerInfo = peerInfo;
     this.state = 'ready';
     this.input.setPeerPlatform(peerInfo.platform || '');
@@ -1266,6 +1303,7 @@ export class RustDeskSession {
       version: peerInfo.version,
       features: JSON.stringify({
         privacy_mode: peerInfo.features?.privacy_mode ?? false,
+        terminal: peerInfo.features?.terminal ?? false,
       }),
       current_display: String(this.currentDisplay),
       resolutions: JSON.stringify(resolutions),
@@ -1427,6 +1465,19 @@ export class RustDeskSession {
       default:
         return undefined;
     }
+  }
+
+  private handleMultiClipboards(multi: {
+    clipboards: Array<{
+      compress: boolean;
+      content: Uint8Array;
+      format: ClipboardFormat;
+    }>;
+  }): void {
+    const text = (multi.clipboards ?? []).find(
+      (clip) => clip.format === ClipboardFormat.Text
+    );
+    if (text) this.handleClipboard(text);
   }
 
   private handleClipboard(clip: {

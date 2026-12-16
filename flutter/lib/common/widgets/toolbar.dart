@@ -641,6 +641,7 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
   }
   if (isDefaultConn &&
       isWebDesktop &&
+      ffiModel.pi.features.terminal &&
       bind.mainGetBuildinOption(key: kOptionHideToolbarTerminal) != 'Y' &&
       !isTerminalMenuHidden()) {
     v.add(

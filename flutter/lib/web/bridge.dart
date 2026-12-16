@@ -595,18 +595,21 @@ class RustdeskImpl {
       required bool isRemote,
       required bool isDir,
       dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
-          'send_files',
-          jsonEncode({
-            'id': actId,
-            'path': path,
-            'to': to,
-            'file_num': fileNum,
-            'include_hidden': includeHidden,
-            'is_remote': isRemote,
-            'is_dir': isDir,
-          })
-        ]));
+    // Invoke synchronously so a download's showDirectoryPicker() runs inside
+    // the click callback's transient user activation, before any await.
+    js.context.callMethod('setByName', [
+      'send_files',
+      jsonEncode({
+        'id': actId,
+        'path': path,
+        'to': to,
+        'file_num': fileNum,
+        'include_hidden': includeHidden,
+        'is_remote': isRemote,
+        'is_dir': isDir,
+      })
+    ]);
+    return Future.value();
   }
 
   Future<void> sessionSetConfirmOverrideFile(

@@ -507,3 +507,256 @@ test('remote echo of the upload FileResponse.done does not emit a second job_don
   );
   expect(events.filter((event) => event.name === 'job_done')).toHaveLength(1);
 });
+
+test('download asks for a destination from the click before sending the remote request', async () => {
+  let resolvePick!: () => void;
+  const pendingPick = new Promise<void>((resolve) => {
+    resolvePick = resolve;
+  });
+  const prepareDownload = jest.fn(() => pendingPick);
+  const writer: WritableWriter = {
+    write: jest.fn(async () => {}),
+    close: jest.fn(async () => {}),
+    abort: jest.fn(async () => {}),
+  };
+  const { files, messages } = makeFiles({
+    sink: { prepareDownload, open: jest.fn(async () => writer) },
+  });
+  const sending = files.sendFiles({
+    id: 41,
+    path: '/remote/a.txt',
+    to: 'a.txt',
+    fileNum: 0,
+    isRemote: true,
+  });
+  expect(prepareDownload).toHaveBeenCalledWith(41);
+  expect(messages).toHaveLength(0);
+  resolvePick();
+  await sending;
+  expect(messages[0].file_action?.send).toMatchObject({ id: 41, path: '/remote/a.txt' });
+});
+
+test('a cancelled destination picker reports job_error and sends no transfer request', async () => {
+  const prepareDownload = jest.fn(async () => {
+    throw Object.assign(new Error('user cancelled destination picker'), { name: 'AbortError' });
+  });
+  const { files, messages, events } = makeFiles({
+    sink: { prepareDownload, open: jest.fn() },
+  });
+  await files.sendFiles({
+    id: 42,
+    path: '/remote/a.txt',
+    to: 'a.txt',
+    fileNum: 0,
+    isRemote: true,
+  });
+  expect(messages).toHaveLength(0);
+  expect(events[events.length - 1]).toMatchObject({
+    name: 'job_error',
+    id: '42',
+    err: 'user cancelled destination picker',
+  });
+});
+
+test('download skip leaves an existing destination untouched and reports the real local path', async () => {
+  const open = jest.fn();
+  const stat = jest.fn(async () => ({ size: 3, lastModified: 1700000000000 }));
+  const { files, messages, events } = makeFiles({
+    sink: { prepareDownload: jest.fn(async () => {}), stat, open },
+  });
+  await files.sendFiles({
+    id: 7,
+    path: '/remote/a.txt',
+    to: '/local/a.txt',
+    fileNum: 0,
+    isRemote: true,
+  });
+  files.handleMessage(
+    Message.fromPartial({
+      file_response: {
+        dir: {
+          id: 7,
+          path: '/remote/a.txt',
+          entries: [{ entry_type: 4, name: '', size: 3, modified_time: 1700000000 }],
+        },
+      },
+    })
+  );
+  files.handleMessage(
+    Message.fromPartial({
+      file_response: {
+        digest: {
+          id: 7,
+          file_num: 0,
+          is_upload: false,
+          file_size: 3,
+          last_modified: 1700000000,
+        },
+      },
+    })
+  );
+  await waitFor(() => events.some((event) => event.name === 'override_file_confirm'));
+  expect(open).not.toHaveBeenCalled();
+  expect(messages.some((message) => message.file_action?.send_confirm)).toBe(false);
+  expect(events.find((event) => event.name === 'override_file_confirm')).toMatchObject({
+    id: '7',
+    file_num: '0',
+    read_path: '/local/a.txt',
+    is_upload: 'false',
+    is_identical: 'true',
+  });
+  await files.confirmOverrideFile(7, 0, false, false, false);
+  await waitFor(() => messages.some((message) => message.file_action?.send_confirm));
+  expect(messages.find((message) => message.file_action?.send_confirm)?.file_action?.send_confirm)
+    .toMatchObject({ id: 7, file_num: 0, skip: true });
+  expect(open).not.toHaveBeenCalled();
+  files.handleMessage(
+    Message.fromPartial({ file_response: { done: { id: 7, file_num: 1 } } })
+  );
+  await waitFor(() => events.some((event) => event.name === 'job_done'));
+  expect(events.some((event) => event.name === 'job_error')).toBe(false);
+});
+
+test('download overwrite opens the writer only after confirmation and remembers the decision', async () => {
+  const writer: WritableWriter = {
+    write: jest.fn(async () => {}),
+    close: jest.fn(async () => {}),
+    abort: jest.fn(async () => {}),
+  };
+  const open = jest.fn(async (_job: any) => writer);
+  const stat = jest.fn(async () => ({ size: 3, lastModified: 1700000000000 }));
+  const { files, messages, events } = makeFiles({
+    sink: { prepareDownload: jest.fn(async () => {}), stat, open },
+  });
+  await files.sendFiles({
+    id: 8,
+    path: '/remote/folder',
+    to: '/local/folder',
+    fileNum: 0,
+    isRemote: true,
+  });
+  files.handleMessage(
+    Message.fromPartial({
+      file_response: {
+        dir: {
+          id: 8,
+          path: '/remote/folder',
+          entries: [
+            { entry_type: 4, name: 'a.txt', size: 3, modified_time: 1700000000 },
+            { entry_type: 4, name: 'b.txt', size: 3, modified_time: 1700000000 },
+          ],
+        },
+      },
+    })
+  );
+  files.handleMessage(
+    Message.fromPartial({
+      file_response: {
+        digest: {
+          id: 8,
+          file_num: 0,
+          is_upload: false,
+          file_size: 3,
+          last_modified: 1700000000,
+        },
+      },
+    })
+  );
+  await waitFor(() => events.some((event) => event.name === 'override_file_confirm'));
+  expect(open).not.toHaveBeenCalled();
+  expect(events.find((event) => event.name === 'override_file_confirm')).toMatchObject({
+    read_path: 'folder/a.txt',
+    is_upload: 'false',
+    is_identical: 'true',
+  });
+  await files.confirmOverrideFile(8, 0, true, true, false);
+  await waitFor(() => open.mock.calls.length === 1);
+  expect(open).toHaveBeenCalledWith({
+    id: 8,
+    fileNum: 0,
+    relativePath: 'folder/a.txt',
+    totalBytes: 3,
+  });
+  expect(
+    messages.find((message) => message.file_action?.send_confirm)?.file_action?.send_confirm
+  ).toMatchObject({ id: 8, file_num: 0, offset_blk: 0 });
+  files.handleMessage(
+    Message.fromPartial({
+      file_response: {
+        digest: {
+          id: 8,
+          file_num: 1,
+          is_upload: false,
+          file_size: 3,
+          last_modified: 1700000000,
+        },
+      },
+    })
+  );
+  await waitFor(() => open.mock.calls.length === 2);
+  // Remembered overwrite needs no second dialog.
+  expect(events.filter((event) => event.name === 'override_file_confirm')).toHaveLength(1);
+  expect(open.mock.calls[1][0]).toMatchObject({ fileNum: 1, relativePath: 'folder/b.txt' });
+  files.handleMessage(
+    Message.fromPartial({ file_response: { done: { id: 8, file_num: 2 } } })
+  );
+  await waitFor(() => events.some((event) => event.name === 'job_done'));
+  expect(writer.close).toHaveBeenCalledTimes(2);
+});
+
+test('a failed writer close reports job_error instead of job_done', async () => {
+  const writer: WritableWriter = {
+    write: jest.fn(async () => {}),
+    close: jest.fn(async () => {
+      throw new Error('disk full while committing file');
+    }),
+    abort: jest.fn(async () => {}),
+  };
+  const abortJob = jest.fn(async () => {});
+  const { files, messages, events } = makeFiles({
+    sink: { open: jest.fn(async () => writer), abortJob },
+  });
+  await files.sendFiles({
+    id: 15,
+    path: '/remote/a.txt',
+    to: 'a.txt',
+    fileNum: 0,
+    isRemote: true,
+  });
+  files.handleMessage(
+    Message.fromPartial({
+      file_response: {
+        dir: {
+          id: 15,
+          path: '/remote/a.txt',
+          entries: [{ entry_type: 4, name: '', size: 3 }],
+        },
+      },
+    })
+  );
+  files.handleMessage(
+    Message.fromPartial({
+      file_response: {
+        digest: { id: 15, file_num: 0, is_upload: false, file_size: 3 },
+      },
+    })
+  );
+  await waitFor(() => messages.some((message) => message.file_action?.send_confirm));
+  files.handleMessage(
+    Message.fromPartial({
+      file_response: { block: { id: 15, file_num: 0, data: new Uint8Array([1, 2, 3]) } },
+    })
+  );
+  await waitFor(() => (writer.write as jest.Mock).mock.calls.length === 1);
+  files.handleMessage(
+    Message.fromPartial({ file_response: { done: { id: 15, file_num: 1 } } })
+  );
+  await waitFor(() => events.some((event) => event.name === 'job_error'));
+  expect(events.some((event) => event.name === 'job_done')).toBe(false);
+  const error = events.find((event) => event.name === 'job_error')!;
+  expect(error).toMatchObject({ id: '15', file_num: '0' });
+  expect(String(error.err)).toContain('disk full while committing file');
+  expect(writer.abort).toHaveBeenCalled();
+  expect(abortJob).toHaveBeenCalledWith(15);
+  expect(messages.some((message) => message.file_action?.cancel?.id === 15)).toBe(true);
+});

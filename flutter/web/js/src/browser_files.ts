@@ -123,8 +123,14 @@ export interface BrowserFileSinkOptions {
   pickDirectory?: () => Promise<FileSystemDirectoryHandle>;
 }
 
+function isNotFoundError(error: unknown): boolean {
+  const name = (error as any)?.name;
+  return name === 'NotFoundError' || name === 'TypeMismatchError';
+}
+
 export class BrowserFileSink {
   private roots = new Map<number, FileSystemDirectoryHandle>();
+  private rootPick?: Promise<FileSystemDirectoryHandle>;
 
   constructor(private options: BrowserFileSinkOptions = {}) {}
 
@@ -137,11 +143,54 @@ export class BrowserFileSink {
     return picker({ mode: 'readwrite' });
   }
 
+  private acquireRoot(): Promise<FileSystemDirectoryHandle> {
+    if (!this.rootPick) {
+      this.rootPick = this.pickDirectory().finally(() => {
+        this.rootPick = undefined;
+      });
+    }
+    return this.rootPick;
+  }
+
+  /**
+   * Ask for the destination directory from the click that starts a download.
+   * All jobs in the same selection batch share one picker call; later batches
+   * prompt again.
+   */
+  async prepareDownload(jobId: number): Promise<void> {
+    const root = await this.acquireRoot();
+    this.roots.set(jobId, root);
+  }
+
+  /** Look up an existing destination without creating or truncating anything. */
+  async stat(job: DownloadJob): Promise<{ size: number; lastModified: number } | undefined> {
+    const parts = safeRelativePath(job.relativePath);
+    const root = this.roots.get(job.id);
+    if (!root) throw new Error('Download destination is not selected');
+    let directory = root;
+    for (let i = 0; i < parts.length - 1; i++) {
+      try {
+        directory = await directory.getDirectoryHandle(parts[i]);
+      } catch (error) {
+        if (isNotFoundError(error)) return undefined;
+        throw error;
+      }
+    }
+    try {
+      const handle = await directory.getFileHandle(parts[parts.length - 1]);
+      const file = await handle.getFile();
+      return { size: file.size, lastModified: file.lastModified };
+    } catch (error) {
+      if (isNotFoundError(error)) return undefined;
+      throw error;
+    }
+  }
+
   async open(job: DownloadJob): Promise<WritableWriter> {
     const parts = safeRelativePath(job.relativePath);
     let root = this.roots.get(job.id);
     if (!root) {
-      root = await this.pickDirectory();
+      root = await this.acquireRoot();
       this.roots.set(job.id, root);
     }
     let directory = root;
@@ -152,18 +201,25 @@ export class BrowserFileSink {
     const handle = await directory.getFileHandle(name, { create: true });
     const writable = await handle.createWritable();
     let closed = false;
+    let closing = false;
     let aborted = false;
     const writer: WritableWriter = {
       write: async (chunk: Uint8Array) => {
-        if (closed || aborted) throw new Error('file writer is closed');
+        if (closed || closing || aborted) throw new Error('file writer is closed');
         await writable.write(chunk);
       },
       close: async () => {
-        if (closed || aborted) return;
-        closed = true;
-        await writable.close();
+        if (closed || closing || aborted) return;
+        closing = true;
+        try {
+          await writable.close();
+          closed = true;
+        } finally {
+          closing = false;
+        }
       },
       abort: async () => {
+        // Even after a failed close(), try to release the underlying stream.
         if (closed || aborted) return;
         aborted = true;
         try {

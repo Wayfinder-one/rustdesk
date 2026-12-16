@@ -6,7 +6,8 @@ import {
   passwordForChallenge,
   passwordForHash,
 } from './crypto';
-import { Message, PeerInfo } from './message';
+import { ClipboardFormat, Message, PeerInfo } from './message';
+import { ClipboardController } from './clipboard';
 import {
   ConnType,
   IdPk,
@@ -341,7 +342,9 @@ test('peer_info is emitted only after successful login and exposes display metad
   const peerInfoEvent = fixture.events.find((event) => event.name === 'peer_info')!;
   expect(peerInfoEvent.username).toBe('alice');
   expect(peerInfoEvent.platform).toBe('Windows');
-  expect(peerInfoEvent.features).toBe(JSON.stringify({ privacy_mode: false }));
+  expect(peerInfoEvent.features).toBe(
+    JSON.stringify({ privacy_mode: false, terminal: false })
+  );
   const displays = JSON.parse(String(peerInfoEvent.displays));
   expect(displays).toHaveLength(2);
   expect(displays[0]).toMatchObject({ width: 1920, height: 1080, cursor_embedded: 0 });
@@ -463,4 +466,134 @@ test('in-memory conn token is reused locally and never sent to the rendezvous se
     )
   );
   expect(fixture.session.getCommon('conn_token')).toBe('');
+});
+
+
+test('multi_clipboards chooses the first text entry and reuses local clipboard receive path', async () => {
+  const fixture = await createFixture();
+  const connected = await connect(fixture, {
+    kind: 'desktop',
+    password: '',
+    loginMethod: '',
+  });
+  const writeText = jest.fn(async (_text: string) => {});
+  const controller = new ClipboardController({
+    clipboard: { writeText, readText: jest.fn(async () => '') },
+    sendClipboard: jest.fn(),
+  });
+  (fixture.session as any).clipboard = controller;
+  await peerSend(connected, {
+    multi_clipboards: {
+      clipboards: [
+        { format: ClipboardFormat.Html, content: encoder.encode('<b>ignored</b>'), compress: false },
+        { format: ClipboardFormat.Text, content: encoder.encode('远程剪贴板'), compress: false },
+      ],
+    },
+  });
+  await waitUntil(() => writeText.mock.calls.length === 1);
+  expect(writeText).toHaveBeenCalledWith('远程剪贴板');
+  expect(controller.pendingText).toBe('');
+  await peerSend(connected, {
+    multi_clipboards: {
+      clipboards: [
+        { format: ClipboardFormat.ImagePng, content: new Uint8Array([1, 2, 3]), compress: false },
+      ],
+    },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(writeText).toHaveBeenCalledTimes(1);
+});
+
+test('leaving view-only sends BoolOption.No and restores remembered toggles', async () => {
+  const fixture = await createFixture();
+  const connected = await connect(fixture, {
+    kind: 'desktop',
+    password: '',
+    loginMethod: '',
+  });
+  await peerSend(connected, { login_response: { peer_info: twoDisplays() } });
+  await waitUntil(() => fixture.session.state === 'ready');
+
+  fixture.session.handle('option:toggle', 'view-only');
+  let message = await connected.reader.next();
+  expect(message.misc?.option).toMatchObject({
+    disable_keyboard: 2,
+    disable_clipboard: 2,
+    show_remote_cursor: 2,
+    enable_file_transfer: 1,
+    lock_after_session_end: 1,
+  });
+
+  for (const name of [
+    'disable-clipboard',
+    'show-remote-cursor',
+    'enable-file-copy-paste',
+    'lock-after-session-end',
+  ]) {
+    fixture.session.handle('option:toggle', name);
+    await connected.reader.next();
+  }
+
+  fixture.session.handle('option:toggle', 'view-only');
+  message = await connected.reader.next();
+  expect(message.misc?.option).toMatchObject({
+    disable_keyboard: 1,
+    disable_clipboard: 2,
+    show_remote_cursor: 2,
+    enable_file_transfer: 2,
+    lock_after_session_end: 2,
+  });
+});
+
+test('terminal sessions reject peers without terminal support instead of sending open actions', async () => {
+  const fixture = await createFixture();
+  const connected = await connect(fixture, {
+    kind: 'terminal',
+    password: '',
+    loginMethod: '',
+  });
+  await peerSend(connected, {
+    login_response: {
+      peer_info: {
+        ...twoDisplays(),
+        version: '1.2.3',
+        features: { privacy_mode: false, terminal: false },
+      },
+    },
+  });
+  await waitUntil(() => fixture.events.some((event) => event.name === 'msgbox'));
+  expect(fixture.events.find((event) => event.name === 'msgbox')).toMatchObject({
+    name: 'msgbox',
+    type: 'error',
+    title: 'Remote terminal not supported',
+    text: 'Remote terminal is not supported by the remote side. Please upgrade to version 1.4.1 or higher.',
+  });
+  expect(fixture.session.state).toBe('closed');
+  expect((fixture.session as any).terminal.active.size).toBe(0);
+});
+
+test('newer peers that omit terminal support report a capability error', async () => {
+  const fixture = await createFixture();
+  const connected = await connect(fixture, {
+    kind: 'terminal',
+    password: '',
+    loginMethod: '',
+  });
+  await peerSend(connected, {
+    login_response: {
+      peer_info: {
+        ...twoDisplays(),
+        version: '1.4.5',
+        features: { privacy_mode: false, terminal: false },
+      },
+    },
+  });
+  await waitUntil(() => fixture.events.some((event) => event.name === 'msgbox'));
+  expect(fixture.events.find((event) => event.name === 'msgbox')).toMatchObject({
+    name: 'msgbox',
+    type: 'error',
+    title: 'Remote terminal not supported',
+    text: 'Remote terminal is not supported by the remote side.',
+  });
+  expect(fixture.session.state).toBe('closed');
 });

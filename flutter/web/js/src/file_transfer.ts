@@ -26,6 +26,16 @@ export interface UploadSource {
 export interface DownloadSink {
   open(job: DownloadJob): Promise<WritableWriter>;
   abortJob?(jobId: number): Promise<void>;
+  prepareDownload?(jobId: number): Promise<void>;
+  stat?(job: DownloadJob): Promise<{ size: number; lastModified: number } | undefined>;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function jobStopped(job: { status: string }): boolean {
+  return job.status === 'cancelled' || job.status === 'error';
 }
 
 export interface FileTransferDeps {
@@ -61,7 +71,7 @@ interface TransferJobState {
   uploadWaiters: Map<number, (decision: UploadDecision) => void>;
   localFiles?: LocalFile[];
   writers: Map<number, WritableWriter>;
-  writerPromises: Map<number, Promise<WritableWriter>>;
+  writerPromises: Map<number, Promise<WritableWriter | null>>;
   blocks: Array<{
     fileNum: number;
     data: Uint8Array;
@@ -215,6 +225,21 @@ export class FileTransferSession {
     const isDownload = request.isRemote === true;
     if (isDownload) {
       validatePath(request.path ?? '', 'remote path');
+      // The destination directory must be chosen from the click that started
+      // the download, before a network round trip can consume the browser's
+      // transient user activation. Batched jobs reuse one pending picker.
+      if (this.deps.sink?.prepareDownload) {
+        try {
+          await this.deps.sink.prepareDownload(id);
+        } catch (error) {
+          this.emit('job_error', {
+            id: String(id),
+            file_num: String(request.fileNum ?? 0),
+            err: errorMessage(error),
+          });
+          return;
+        }
+      }
       const job: TransferJobState = this.createJob({
         id,
         direction: 'download',
@@ -666,12 +691,13 @@ export class FileTransferSession {
 
   private emitOverrideConfirm(
     digest: FileTransferDigest,
-    job?: TransferJobState
+    job?: TransferJobState,
+    readPath?: string
   ): void {
     this.emit('override_file_confirm', {
       id: String(digest.id),
       file_num: String(digest.file_num),
-      read_path: job?.to || job?.path || '',
+      read_path: readPath || job?.to || job?.path || '',
       is_upload: String(digest.is_upload),
       is_identical: String(digest.is_identical),
     });
@@ -685,45 +711,86 @@ export class FileTransferSession {
     return `${baseName}/${entry ? entry.name : ''}`;
   }
 
+  private downloadDisplayPath(
+    job: TransferJobState,
+    fileNum: number,
+    relativePath: string
+  ): string {
+    const entry = job.files[fileNum];
+    if (entry && entry.name !== '') return relativePath;
+    return job.to || relativePath;
+  }
+
   private async handleDownloadDigest(
     job: TransferJobState,
     digest: FileTransferDigest
   ): Promise<void> {
-    if (job.status === 'cancelled') return;
+    if (job.status === 'cancelled' || job.status === 'error') return;
     job.status = 'active';
     if (job.writerPromises.has(digest.file_num)) return;
     if (!this.deps.sink) {
       await this.failDownloadJob(job, 'File System Access is unavailable', digest.file_num);
       return;
     }
-    const promise = (async () => {
-      const writer = await this.deps.sink!.open({
-        id: job.id,
-        fileNum: digest.file_num,
-        relativePath: this.downloadRelativePath(job, digest.file_num),
-        totalBytes: digest.file_size,
-      });
-      if (job.status === 'cancelled') {
+    const sink = this.deps.sink;
+    const request: DownloadJob = {
+      id: job.id,
+      fileNum: digest.file_num,
+      relativePath: this.downloadRelativePath(job, digest.file_num),
+      totalBytes: digest.file_size,
+    };
+    const promise = (async (): Promise<WritableWriter | null> => {
+      // Never create or truncate a destination before checking whether an
+      // existing local file needs user confirmation.
+      const existing = sink.stat ? await sink.stat(request) : undefined;
+      if (jobStopped(job)) return null;
+      if (existing) {
+        let overwrite = job.strategy;
+        if (overwrite === undefined) {
+          const resolver = new Promise<boolean>((resolve) => {
+            job.overrideResolvers.set(digest.file_num, resolve);
+          });
+          const localIsIdentical =
+            existing.size === digest.file_size &&
+            Math.floor(existing.lastModified / 1000) === digest.last_modified;
+          this.emitOverrideConfirm(
+            {
+              ...digest,
+              last_modified: Math.floor(existing.lastModified / 1000),
+              file_size: existing.size,
+              is_identical: localIsIdentical,
+            },
+            job,
+            this.downloadDisplayPath(job, digest.file_num, request.relativePath)
+          );
+          overwrite = await resolver;
+          if (jobStopped(job)) return null;
+        }
+        if (!overwrite) {
+          await this.sendConfirm(job.id, digest.file_num, false);
+          return null;
+        }
+      }
+      if (jobStopped(job)) return null;
+      const writer = await sink.open(request);
+      if (jobStopped(job)) {
         await writer.abort();
-        throw new Error('cancelled');
+        return null;
       }
       job.writers.set(digest.file_num, writer);
+      await this.sendConfirm(job.id, digest.file_num, true);
       return writer;
     })();
     job.writerPromises.set(digest.file_num, promise);
     try {
-      await promise;
-      if ((job.status as JobStatus) === 'cancelled') return;
-      await this.sendConfirm(job.id, digest.file_num, true);
-      this.kickDownloadWrites(job);
+      const writer = await promise;
+      if (writer && !jobStopped(job)) {
+        this.kickDownloadWrites(job);
+      }
     } catch (error) {
       job.writerPromises.delete(digest.file_num);
       if ((job.status as JobStatus) === 'cancelled') return;
-      await this.failDownloadJob(
-        job,
-        error instanceof Error ? error.message : String(error),
-        digest.file_num
-      );
+      await this.failDownloadJob(job, errorMessage(error), digest.file_num);
     }
   }
 
@@ -736,10 +803,14 @@ export class FileTransferSession {
           const block = job.blocks[0];
           const writerPromise = job.writerPromises.get(block.fileNum);
           if (!writerPromise) break;
-          let writer: WritableWriter;
+          let writer: WritableWriter | null;
           try {
             writer = await writerPromise;
           } catch (_) {
+            job.blocks.shift();
+            continue;
+          }
+          if (!writer) {
             job.blocks.shift();
             continue;
           }
@@ -816,12 +887,19 @@ export class FileTransferSession {
   private async finishDownload(job: TransferJobState, fileNum: number): Promise<void> {
     await this.waitForDownloadWrites(job);
     if (job.status !== 'active' && job.status !== 'pending') return;
-    for (const [, writer] of job.writers) {
+    for (const [writerFileNum, writer] of job.writers) {
       try {
         await writer.close();
-      } catch (_) {
-        // A closed writer is harmless; the handler already reported its error.
+      } catch (error) {
+        if (jobStopped(job)) return;
+        await this.failDownloadJob(
+          job,
+          `Failed to save file: ${errorMessage(error)}`,
+          writerFileNum
+        );
+        return;
       }
+      if (jobStopped(job)) return;
     }
     job.writers.clear();
     job.writerPromises.clear();

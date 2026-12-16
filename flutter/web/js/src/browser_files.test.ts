@@ -102,6 +102,63 @@ test('BrowserFileSink abort forwards to the writable exactly once', async () => 
   expect(fake.writable.close).not.toHaveBeenCalled();
 });
 
+test('a failed writer close leaves the writer abortable to release the stream', async () => {
+  const fake = fakeDirectoryHandle('root');
+  fake.writable.close.mockRejectedValueOnce(new Error('quota exceeded'));
+  const sink = new BrowserFileSink({ pickDirectory: async () => fake.root as any });
+  const writer = await sink.open({ id: 4, fileNum: 0, relativePath: 'sub/中文.txt' });
+  await expect(writer.close()).rejects.toThrow('quota exceeded');
+  await writer.abort();
+  await writer.abort();
+  expect(fake.writable.abort).toHaveBeenCalledTimes(1);
+});
+
+test('download preparation picks one destination per batch and stat never creates or truncates', async () => {
+  let resolvePick!: (handle: any) => void;
+  const pickDirectory = jest.fn(
+    () =>
+      new Promise<any>((resolve) => {
+        resolvePick = resolve;
+      })
+  );
+  const writable = makeWritable();
+  const existingHandle = {
+    kind: 'file' as const,
+    name: 'existing.txt',
+    getFile: jest.fn(async () => ({ size: 5, lastModified: 1700000000000 })),
+    createWritable: jest.fn(async () => writable),
+  };
+  const root: any = {
+    kind: 'directory' as const,
+    name: 'root',
+    getDirectoryHandle: jest.fn(async () => {
+      throw Object.assign(new Error('missing'), { name: 'NotFoundError' });
+    }),
+    getFileHandle: jest.fn(async (name: string, options?: { create?: boolean }) => {
+      if (name === 'existing.txt') return existingHandle;
+      if (options?.create) return existingHandle;
+      throw Object.assign(new Error('missing'), { name: 'NotFoundError' });
+    }),
+  };
+  const sink = new BrowserFileSink({ pickDirectory });
+  const first = sink.prepareDownload(1);
+  const second = sink.prepareDownload(2);
+  // The picker is invoked synchronously while the click's user activation lasts.
+  expect(pickDirectory).toHaveBeenCalledTimes(1);
+  resolvePick(root);
+  await Promise.all([first, second]);
+  expect(pickDirectory).toHaveBeenCalledTimes(1);
+  expect(
+    await sink.stat({ id: 1, fileNum: 0, relativePath: 'existing.txt' })
+  ).toEqual({ size: 5, lastModified: 1700000000000 });
+  expect(await sink.stat({ id: 1, fileNum: 1, relativePath: 'missing.txt' })).toBeUndefined();
+  expect(await sink.stat({ id: 2, fileNum: 0, relativePath: 'missing/child.txt' })).toBeUndefined();
+  expect(existingHandle.getFile).toHaveBeenCalledTimes(1);
+  expect(existingHandle.createWritable).not.toHaveBeenCalled();
+  await sink.open({ id: 1, fileNum: 0, relativePath: 'existing.txt' });
+  expect(existingHandle.createWritable).toHaveBeenCalledTimes(1);
+});
+
 test('BrowserFileSource enumerates directory files with relative paths and empty directories', async () => {
   const file = new File([new Uint8Array([1, 2, 3])], '中文.txt');
   const fileHandle = {
