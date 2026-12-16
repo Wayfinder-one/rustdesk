@@ -46,9 +46,9 @@ const LINUX_LETTERS: Record<string, number> = {
   S: 31, T: 20, U: 22, V: 47, W: 17, X: 45, Y: 21, Z: 44,
 };
 
-const WIN_DIGITS = [0x0b, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a];
-const MAC_DIGITS = [0x1d, 0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1a, 0x1c, 0x19];
-const LINUX_DIGITS = [11, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+const WIN_DIGITS = [0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b];
+const MAC_DIGITS = [0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1a, 0x1c, 0x19, 0x1d];
+const LINUX_DIGITS = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 
 function buildHidMap(
   letters: Record<string, number>,
@@ -239,6 +239,7 @@ const LEGACY_CHAR_NAMES: Record<string, string> = {
   VK_PERIOD: '.',
   VK_SLASH: '/',
   VK_BACKQUOTE: '`',
+  VK_BACKSLASH: '\\',
 };
 
 function legacyCharForName(name: string): string | undefined {

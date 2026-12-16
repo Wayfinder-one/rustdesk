@@ -123,8 +123,25 @@ test('legacy key names, unicode packets and input strings encode current KeyEven
     chr: 'a'.charCodeAt(0),
     modifiers: [ControlKey.Shift],
   });
+  input.sendInputKey(JSON.stringify({ name: 'VK_BACKSLASH', down: 'true' }));
+  expect(sent[2].key_event).toMatchObject({
+    chr: '\\'.charCodeAt(0),
+    mode: KeyboardMode.Legacy,
+  });
   input.inputString('中文 abc');
-  expect(sent[2].key_event?.seq).toBe('中文 abc');
+  expect(sent[3].key_event?.seq).toBe('中文 abc');
+});
+
+test('map mode maps digits and editing keys for the peer platform', () => {
+  const { input, sent } = makeInput();
+  input.setPeerPlatform('Windows');
+  input.sendFlutterKey(key('1', 0x1e));
+  input.sendFlutterKey(key('\n', 0x28));
+  input.sendFlutterKey(key('', 0x2a));
+  input.sendFlutterKey(key('', 0xe1));
+  const events = sent.map((message) => message.key_event!);
+  expect(events.map((event) => event.chr)).toEqual([0x02, 0x1c, 0x0e, 0x2a]);
+  expect(events.every((event) => event.mode === KeyboardMode.Map)).toBe(true);
 });
 
 test('macOS and Linux platforms map to their native keycodes', () => {
