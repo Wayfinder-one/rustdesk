@@ -636,3 +636,27 @@ test('terminal peer login errors stay visible instead of becoming Connection clo
     )
   ).toBe(false);
 });
+
+
+test('flutter key events carry explicit key-up so releases are not repeated key-downs', async () => {
+  const fixture = await createFixture();
+  const connected = await connect(fixture, {
+    kind: 'desktop',
+    password: '',
+    loginMethod: '',
+  });
+  fixture.session.handle(
+    'flutter_key_event',
+    JSON.stringify({ name: 'a', usb_hid: 0x04, lock_modes: 0, down: 'true' })
+  );
+  const down = await connected.reader.next();
+  expect(down.key_event).toMatchObject({ down: true, chr: 0x1e, mode: 1 });
+  // Older Dart bridges omitted `down` for the release; it must still be an up.
+  fixture.session.handle(
+    'flutter_key_event',
+    JSON.stringify({ name: 'a', usb_hid: 0x04, lock_modes: 0 })
+  );
+  const up = await connected.reader.next();
+  expect(!!up.key_event?.down).toBe(false);
+  expect(up.key_event?.chr).toBe(0x1e);
+});

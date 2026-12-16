@@ -494,7 +494,7 @@ class RustdeskImpl {
             'name': character,
             'usb_hid': usbHid,
             'lock_modes': lockModes,
-            if (downOrUp) 'down': 'true',
+            'down': downOrUp ? 'true' : 'false',
           })
         ]));
   }

@@ -663,7 +663,9 @@ export class RustDeskSession {
           name: String(data.name ?? ''),
           usbHid: intValue(data.usb_hid, 0),
           lockModes: intValue(data.lock_modes, 0),
-          down: data.down === undefined ? true : boolValue(data.down),
+          // The Flutter bridge used to omit `down` for key-up events; absence
+          // must mean up, otherwise every release becomes a repeated key-down.
+          down: data.down === undefined ? false : boolValue(data.down),
         };
         this.input.sendFlutterKey(event);
         return '';
