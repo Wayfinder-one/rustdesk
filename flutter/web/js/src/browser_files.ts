@@ -46,10 +46,14 @@ function fileStream(file: File): ReadableStream<Uint8Array> {
 }
 
 function localFileFromBrowserFile(file: File, relativePath: string): LocalFile {
+  const modifiedTime = Number.isFinite(file.lastModified)
+    ? Math.floor(file.lastModified / 1000)
+    : 0;
   return {
     name: file.name,
     relativePath,
     size: file.size,
+    modifiedTime,
     stream: () => fileStream(file),
   };
 }

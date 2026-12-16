@@ -1,5 +1,10 @@
-import { ConfigStore, serverEndpoints } from './config';
+import { ConfigStore, normalizeServerPublicKey, serverEndpoints } from './config';
 import { MemoryStorage } from './test_storage';
+
+const VALID_KEY = Buffer.from(Array.from({ length: 32 }, (_, i) => i + 1)).toString(
+  'base64'
+);
+const UNPADDED_KEY = VALID_KEY.replace(/=+$/, '');
 
 test('persists server settings but never passwords or clipboard', () => {
   const store = new ConfigStore(new MemoryStorage(), new MemoryStorage());
@@ -26,11 +31,11 @@ test('server endpoints default to WSS paths and allow explicit reverse-proxy URL
     'option:local',
     JSON.stringify({ name: 'custom-rendezvous-server', value: 'rd.example.com' })
   );
-  store.set('option:local', JSON.stringify({ name: 'key', value: 'public-key' }));
+  store.set('option:local', JSON.stringify({ name: 'key', value: VALID_KEY }));
   expect(serverEndpoints(store)).toEqual({
     idWs: 'wss://rd.example.com/ws/id',
     relayWs: 'wss://rd.example.com/ws/relay',
-    key: 'public-key',
+    key: VALID_KEY,
   });
   store.set(
     'option:local',
@@ -44,15 +49,81 @@ test('server endpoints default to WSS paths and allow explicit reverse-proxy URL
   expect(() => serverEndpoints(store)).toThrow('WSS is required');
 });
 
+test('server endpoints normalize unpadded keys to canonical 32-byte base64', () => {
+  const store = new ConfigStore(new MemoryStorage(), new MemoryStorage());
+  store.set(
+    'option:local',
+    JSON.stringify({ name: 'custom-rendezvous-server', value: 'rd.example.com' })
+  );
+  store.set('option:local', JSON.stringify({ name: 'key', value: UNPADDED_KEY }));
+  expect(serverEndpoints(store).key).toBe(VALID_KEY);
+  expect(VALID_KEY).toHaveLength(44);
+  expect(VALID_KEY.endsWith('=')).toBe(true);
+  expect(normalizeServerPublicKey(` ${UNPADDED_KEY} `)).toBe(VALID_KEY);
+  expect(() => normalizeServerPublicKey('public-key')).toThrow(
+    'Invalid RustDesk server public key'
+  );
+  expect(() => normalizeServerPublicKey('')).toThrow(
+    'Invalid RustDesk server public key'
+  );
+  // Valid base64 but not a 32-byte Ed25519 public key.
+  expect(() => normalizeServerPublicKey(Buffer.alloc(31).toString('base64'))).toThrow(
+    'Invalid RustDesk server public key'
+  );
+  expect(() => normalizeServerPublicKey(`${VALID_KEY}!`)).toThrow(
+    'Invalid RustDesk server public key'
+  );
+});
+
+test('server endpoints honor legacy raw keys written by the Flutter settings dialog', () => {
+  const store = new ConfigStore(new MemoryStorage(), new MemoryStorage());
+  store.rawSet('custom-rendezvous-server', 'rd.example.com');
+  store.rawSet('key', UNPADDED_KEY);
+  store.rawSet('relay-server', 'relay.example.com');
+  expect(serverEndpoints(store)).toEqual({
+    idWs: 'wss://rd.example.com/ws/id',
+    relayWs: 'wss://rd.example.com/ws/relay',
+    key: VALID_KEY,
+  });
+  store.rawSet('websocket-relay-url', 'wss://relay.example.com/ws/relay');
+  expect(serverEndpoints(store).relayWs).toBe('wss://relay.example.com/ws/relay');
+});
+
+test('non-empty option:local settings take precedence over legacy raw keys', () => {
+  const store = new ConfigStore(new MemoryStorage(), new MemoryStorage());
+  store.rawSet('custom-rendezvous-server', 'legacy.example.com');
+  store.rawSet('key', VALID_KEY);
+  store.set(
+    'option:local',
+    JSON.stringify({ name: 'custom-rendezvous-server', value: 'scoped.example.com' })
+  );
+  expect(serverEndpoints(store).idWs).toBe('wss://scoped.example.com/ws/id');
+  expect(serverEndpoints(store).key).toBe(VALID_KEY);
+  // Clearing the scoped host falls back to the legacy raw host.
+  store.set(
+    'option:local',
+    JSON.stringify({ name: 'custom-rendezvous-server', value: '' })
+  );
+  expect(serverEndpoints(store).idWs).toBe('wss://legacy.example.com/ws/id');
+});
+
 test('missing server or key is rejected and unknown config scopes fail', () => {
   const store = new ConfigStore(new MemoryStorage(), new MemoryStorage());
   expect(() => serverEndpoints(store)).toThrow(
     'RustDesk server and public key are required'
   );
   store.set('option:local', JSON.stringify({ name: 'custom-rendezvous-server', value: 'https://rd.example.com' }));
-  store.set('option:local', JSON.stringify({ name: 'key', value: 'public-key' }));
+  store.set('option:local', JSON.stringify({ name: 'key', value: VALID_KEY }));
   expect(() => serverEndpoints(store)).toThrow(
     'RustDesk server and public key are required'
+  );
+  store.set(
+    'option:local',
+    JSON.stringify({ name: 'custom-rendezvous-server', value: 'rd.example.com' })
+  );
+  store.set('option:local', JSON.stringify({ name: 'key', value: 'public-key' }));
+  expect(() => serverEndpoints(store)).toThrow(
+    'Invalid RustDesk server public key'
   );
   expect(() => store.set('option:unknown', JSON.stringify({ name: 'x', value: 'y' }))).toThrow(
     'Unsupported config command: option:unknown'

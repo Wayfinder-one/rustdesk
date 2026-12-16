@@ -4,6 +4,8 @@ export interface ServerEndpoints {
   key: string;
 }
 
+const SERVER_PUBLIC_KEY_BYTES = 32;
+
 const SENSITIVE_OPTION_NAMES = new Set([
   'password',
   'os-password',
@@ -133,20 +135,84 @@ export class ConfigStore {
   }
 }
 
+function encodeBase64(bytes: Uint8Array): string {
+  const alphabet =
+    'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  let result = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i];
+    const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    result += alphabet[a >> 2];
+    result += alphabet[((a & 3) << 4) | (b >> 4)];
+    result += i + 1 < bytes.length ? alphabet[((b & 15) << 2) | (c >> 6)] : '=';
+    result += i + 2 < bytes.length ? alphabet[c & 63] : '=';
+  }
+  return result;
+}
+
+/**
+ * Normalize a configured server public key to canonical padded base64.
+ *
+ * hbbs/hbbr compare `licence_key` byte-for-byte against the server's base64
+ * key, so the unpadded 43-character form some UIs store is rejected. The
+ * decoded key must be a 32-byte Ed25519 public key.
+ */
+export function normalizeServerPublicKey(input: string): string {
+  const trimmed = input.trim();
+  if (!trimmed || /\s/.test(trimmed)) {
+    throw new Error('Invalid RustDesk server public key');
+  }
+  const normalised = trimmed.replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
+  if (!/^[A-Za-z0-9+/]+$/.test(normalised) || normalised.length % 4 === 1) {
+    throw new Error('Invalid RustDesk server public key');
+  }
+  const padded = normalised + '='.repeat((4 - (normalised.length % 4)) % 4);
+  let binary: string;
+  try {
+    const atobFn = (globalThis as any).atob;
+    if (typeof atobFn !== 'function') {
+      throw new Error('base64 decoder unavailable');
+    }
+    binary = atobFn(padded) as string;
+  } catch (_) {
+    throw new Error('Invalid RustDesk server public key');
+  }
+  if (binary.length !== SERVER_PUBLIC_KEY_BYTES) {
+    throw new Error('Invalid RustDesk server public key');
+  }
+  const bytes = new Uint8Array(SERVER_PUBLIC_KEY_BYTES);
+  for (let i = 0; i < SERVER_PUBLIC_KEY_BYTES; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return encodeBase64(bytes);
+}
+
+/**
+ * Server settings can arrive through the Flutter settings dialog
+ * (`mainSetOption` stores plain raw keys such as `custom-rendezvous-server`)
+ * or through the scoped `option:local` config path. Prefer a non-empty scoped
+ * value, then fall back to the legacy raw key.
+ */
+function readServerSetting(store: ConfigStore, name: string): string {
+  const scoped = store.get('option:local', name).trim();
+  if (scoped !== '') return scoped;
+  return store.rawGet(name).trim();
+}
+
 export function serverEndpoints(store: ConfigStore): ServerEndpoints {
-  const host = store.get('option:local', 'custom-rendezvous-server').trim();
-  const key = store.get('option:local', 'key').trim();
-  if (!host || host.includes('://') || /\s/.test(host) || !key) {
+  const host = readServerSetting(store, 'custom-rendezvous-server');
+  const rawKey = readServerSetting(store, 'key');
+  if (!host || host.includes('://') || /\s/.test(host) || !rawKey) {
     throw new Error('RustDesk server and public key are required');
   }
+  const key = normalizeServerPublicKey(rawKey);
   const normalisedHost = host.replace(/\/+$/, '');
+  const idWs = readServerSetting(store, 'websocket-id-url');
+  const relayWs = readServerSetting(store, 'websocket-relay-url');
   const result: ServerEndpoints = {
-    idWs:
-      store.get('option:local', 'websocket-id-url') ||
-      `wss://${normalisedHost}/ws/id`,
-    relayWs:
-      store.get('option:local', 'websocket-relay-url') ||
-      `wss://${normalisedHost}/ws/relay`,
+    idWs: idWs || `wss://${normalisedHost}/ws/id`,
+    relayWs: relayWs || `wss://${normalisedHost}/ws/relay`,
     key,
   };
   for (const url of [result.idWs, result.relayWs]) {

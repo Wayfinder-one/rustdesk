@@ -40,12 +40,18 @@ function makeFiles(options: {
   return { files, messages, events: recorded.events };
 }
 
-function localFile(name: string, relativePath: string, chunks: Uint8Array[]): LocalFile {
+function localFile(
+  name: string,
+  relativePath: string,
+  chunks: Uint8Array[],
+  modifiedTime?: number
+): LocalFile {
   const size = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
   return {
     name,
     relativePath,
     size,
+    modifiedTime,
     stream: () =>
       new ReadableStream<Uint8Array>({
         start(controller) {
@@ -361,4 +367,143 @@ test('cancel aborts writer and sends cancel exactly once', async () => {
   expect(writer.abort).toHaveBeenCalledTimes(1);
   const cancels = messages.filter((message) => message.file_action?.cancel?.id === 9);
   expect(cancels).toHaveLength(1);
+});
+
+test('folder upload emits send_emptry_dirs prefixed by the top-level folder and propagates mtime', async () => {
+  const source = localFile('a.txt', 'a.txt', [new Uint8Array([1, 2])], 1700000000);
+  const { files, messages, events } = makeFiles({
+    resolveUpload: async () => ({
+      files: [source],
+      isDirectory: true,
+      emptyDirs: ['empty', 'nested/empty'],
+    }),
+  });
+  await files.sendFiles({
+    id: 30,
+    path: 'folder',
+    to: '/remote/parent/folder',
+    fileNum: 0,
+    isRemote: false,
+  });
+  const emptyDirsEvent = events.find((event) => event.name === 'send_emptry_dirs');
+  expect(emptyDirsEvent).toBeTruthy();
+  expect(JSON.parse(String(emptyDirsEvent!.dirs))).toEqual([
+    'folder/empty',
+    'folder/nested/empty',
+  ]);
+  expect(messages[0].file_action?.receive?.files[0]).toMatchObject({
+    name: 'a.txt',
+    modified_time: 1700000000,
+  });
+  expect(messages[1].file_response?.digest).toMatchObject({
+    file_num: 0,
+    last_modified: 1700000000,
+  });
+});
+
+test('an empty selected folder is still reported as an empty directory to create', async () => {
+  const { files, messages, events } = makeFiles({
+    resolveUpload: async () => ({ files: [], isDirectory: true, emptyDirs: [] }),
+  });
+  await files.sendFiles({
+    id: 31,
+    path: 'empty-folder',
+    to: '/remote/parent/empty-folder',
+    fileNum: 0,
+    isRemote: false,
+  });
+  expect(JSON.parse(String(events.find((e) => e.name === 'send_emptry_dirs')!.dirs))).toEqual([
+    'empty-folder',
+  ]);
+  expect(messages[0].file_action?.receive?.files).toEqual([]);
+  await waitFor(() => events.some((event) => event.name === 'job_done'));
+});
+
+test('download done waits for queued async writes before closing the writer and reporting completion', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const writes: Uint8Array[] = [];
+  const writer: WritableWriter = {
+    write: jest.fn(async (chunk: Uint8Array) => {
+      await gate;
+      writes.push(chunk);
+    }),
+    close: jest.fn(async () => {}),
+    abort: jest.fn(async () => {}),
+  };
+  const abortJob = jest.fn(async () => {});
+  const { files, messages, events } = makeFiles({
+    sink: { open: jest.fn(async () => writer), abortJob },
+  });
+  await files.sendFiles({
+    id: 8,
+    path: '/remote/a.txt',
+    to: '/local/a.txt',
+    fileNum: 0,
+    isRemote: true,
+  });
+  files.handleMessage(
+    Message.fromPartial({
+      file_response: {
+        dir: {
+          id: 8,
+          path: '/remote/a.txt',
+          entries: [{ entry_type: 4, name: '', size: 6, modified_time: 0 }],
+        },
+      },
+    })
+  );
+  files.handleMessage(
+    Message.fromPartial({
+      file_response: {
+        digest: { id: 8, file_num: 0, is_upload: false, file_size: 6, last_modified: 0 },
+      },
+    })
+  );
+  await waitFor(() => messages.some((message) => message.file_action?.send_confirm));
+  files.handleMessage(
+    Message.fromPartial({
+      file_response: { block: { id: 8, file_num: 0, data: new Uint8Array([1, 2, 3]) } },
+    })
+  );
+  files.handleMessage(
+    Message.fromPartial({
+      file_response: { block: { id: 8, file_num: 0, data: new Uint8Array([4, 5, 6]) } },
+    })
+  );
+  files.handleMessage(
+    Message.fromPartial({ file_response: { done: { id: 8, file_num: 1 } } })
+  );
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(writer.close).not.toHaveBeenCalled();
+  expect(events.some((event) => event.name === 'job_done')).toBe(false);
+  release();
+  await waitFor(() => events.some((event) => event.name === 'job_done'));
+  expect(writes).toEqual([new Uint8Array([1, 2, 3]), new Uint8Array([4, 5, 6])]);
+  expect(writer.close).toHaveBeenCalledTimes(1);
+  expect(writer.abort).not.toHaveBeenCalled();
+  expect(abortJob).toHaveBeenCalledWith(8);
+});
+
+test('remote echo of the upload FileResponse.done does not emit a second job_done', async () => {
+  const source = localFile('a.txt', 'a.txt', [new Uint8Array([1])]);
+  const { files, messages, events } = makeFiles({
+    resolveUpload: async () => ({ files: [source], isDirectory: false }),
+  });
+  await files.sendFiles({ id: 12, to: '/remote/a.txt', isRemote: false });
+  files.handleMessage(
+    Message.fromPartial({
+      file_action: { send_confirm: { id: 12, file_num: 0, offset_blk: 0 } },
+    })
+  );
+  await waitFor(() => events.some((event) => event.name === 'job_done'));
+  const doneMessages = messages.filter((message) => message.file_response?.done);
+  expect(doneMessages).toHaveLength(1);
+  // Server CM echoes FileTransferDone after receiving the final done frame.
+  files.handleMessage(
+    Message.fromPartial({ file_response: { done: { id: 12, file_num: 1 } } })
+  );
+  expect(events.filter((event) => event.name === 'job_done')).toHaveLength(1);
 });

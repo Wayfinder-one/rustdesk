@@ -1,7 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/mobile/pages/server_page.dart';
 import 'package:flutter_hbb/mobile/pages/settings_page.dart';
+import 'package:flutter_hbb/web/dummy.dart'
+    if (dart.library.html) 'package:flutter_hbb/web/web_unique.dart';
 import 'package:flutter_hbb/web/settings_page.dart';
+import 'package:flutter_hbb/web/web_terminal_launch.dart';
 import 'package:get/get.dart';
 import '../../common.dart';
 import '../../common/widgets/chat_page.dart';
@@ -154,9 +157,40 @@ class HomePageState extends State<HomePage> {
   }
 }
 
-class WebHomePage extends StatelessWidget {
+class WebHomePage extends StatefulWidget {
+  const WebHomePage({Key? key}) : super(key: key);
+
+  @override
+  State<WebHomePage> createState() => _WebHomePageState();
+}
+
+class _WebHomePageState extends State<WebHomePage> {
   final connectionPage =
       ConnectionPage(appBarActions: <Widget>[const WebSettingsPage()]);
+  bool _webTerminalLaunchHandled = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _launchWebTerminalIfNeeded();
+    });
+  }
+
+  Future<void> _launchWebTerminalIfNeeded() async {
+    if (_webTerminalLaunchHandled) return;
+    _webTerminalLaunchHandled = true;
+    final launch = await waitForWebTerminalLaunch();
+    if (launch == null || !mounted) return;
+    await connect(
+      context,
+      launch.peerId,
+      isTerminal: true,
+      password: launch.password,
+      loginMethod: launch.loginMethod,
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -179,6 +213,9 @@ class WebHomePage extends StatelessWidget {
     }
     final link = webInitialLink;
     webInitialLink = '';
+    if (isWebTerminalEntryLink(link)) {
+      return;
+    }
     final splitter = ["/#/", "/#", "#/", "#"];
     var fakelink = '';
     for (var s in splitter) {

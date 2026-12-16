@@ -84,7 +84,9 @@ async function createFixture(): Promise<Fixture> {
   const serverKeys = sodium.crypto_sign_keypair();
   const peerSign = sodium.crypto_sign_keypair();
   const peerBox = sodium.crypto_box_keypair();
-  const keyBase64 = sodium.to_base64(serverKeys.publicKey);
+  // The server compares `licence_key` byte-for-byte with its configured key,
+  // which is canonical padded standard base64.
+  const keyBase64 = Buffer.from(serverKeys.publicKey).toString('base64');
   store.set(
     'option:local',
     JSON.stringify({ name: 'custom-rendezvous-server', value: 'rd.example.com' })
@@ -426,4 +428,39 @@ test('old kx peers use the single-key cipher path', async () => {
   await waitUntil(() => fixture.transports[1].sent.length >= 3);
   const login = Message.decode(cipher.open(fixture.transports[1].sent[2]));
   expect(login.login_request).toBeTruthy();
+});
+
+test('in-memory conn token is reused locally and never sent to the rendezvous server', async () => {
+  const fixture = await createFixture();
+  const tokenPassword = new Uint8Array(32).fill(5);
+  const token = JSON.stringify({
+    password: Array.from(tokenPassword),
+    password_source: 'Undefined',
+    session_id: 4242,
+  });
+  const connected = await connect(fixture, {
+    kind: 'desktop',
+    password: '',
+    loginMethod: '',
+    connToken: token,
+  });
+  const punch = RendezvousMessage.decode(fixture.transports[0].sent[0]);
+  expect(punch.punch_hole_request?.token).toBe('');
+  await peerSend(connected, { hash: { salt: 'salt', challenge: 'challenge' } });
+  const login = await connected.reader.next();
+  expect(login.login_request?.session_id).toBe(4242);
+  expect(login.login_request?.password).toEqual(
+    passwordForChallenge(tokenPassword, encoder.encode('challenge'))
+  );
+  const minted = JSON.parse(fixture.session.getCommon('conn_token'));
+  expect(minted.session_id).toBe(4242);
+  expect(new Uint8Array(minted.password)).toEqual(tokenPassword);
+
+  await peerSend(connected, { login_response: { error: 'Wrong Password' } });
+  await waitUntil(() =>
+    fixture.events.some(
+      (event) => event.name === 'msgbox' && event.type === 're-input-password'
+    )
+  );
+  expect(fixture.session.getCommon('conn_token')).toBe('');
 });

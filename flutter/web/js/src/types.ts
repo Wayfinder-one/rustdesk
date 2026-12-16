@@ -65,6 +65,8 @@ export interface LocalFile {
   name: string;
   relativePath: string;
   size: number;
+  /** Last modification time in seconds since the Unix epoch, when known. */
+  modifiedTime?: number;
   stream(): ReadableStream<Uint8Array>;
 }
 
@@ -112,8 +114,10 @@ export function versionToNumber(version: string): number {
 
 export function toDartValue(value: unknown): unknown {
   if (typeof value === 'string') return value;
+  if (typeof value === 'boolean' || typeof value === 'number') return value;
   if (value instanceof Uint8Array) return `[${value.toString()}]`;
-  if (value === undefined) return '';
+  if (value === undefined || value === null) return '';
+  if (Array.isArray(value)) return value;
   return JSON.stringify(value);
 }
 

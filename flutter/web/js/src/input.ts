@@ -133,11 +133,26 @@ export function mapHidToKeycode(
 }
 
 function isLetterHid(usbHid: number): boolean {
-  return usbHid >= 0x04 && usbHid <= 0x1d;
+  // A-Z plus the punctuation keys the Rust client includes for Caps Lock
+  // (see is_letter_rdev_key_ex): [ ] ; ' , .
+  return (
+    (usbHid >= 0x04 && usbHid <= 0x1d) ||
+    usbHid === 0x2f ||
+    usbHid === 0x30 ||
+    usbHid === 0x33 ||
+    usbHid === 0x34 ||
+    usbHid === 0x36 ||
+    usbHid === 0x37
+  );
 }
 
 function isNumpadHid(usbHid: number): boolean {
-  return (usbHid >= 0x59 && usbHid <= 0x63) || usbHid === 0x67;
+  // Numpad operators/enter/decimal and digits, matching is_numpad_rdev_key.
+  return (
+    (usbHid >= 0x54 && usbHid <= 0x57) ||
+    (usbHid >= 0x59 && usbHid <= 0x63) ||
+    usbHid === 0x67
+  );
 }
 
 function lockModifiers(lockModes: number, usbHid: number): ControlKey[] {

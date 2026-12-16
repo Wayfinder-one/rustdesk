@@ -55,6 +55,7 @@ function bytesToBase64(bytes: Uint8Array): string {
 
 export class TerminalController {
   private active = new Set<number>();
+  private dataQueue: Promise<void> = Promise.resolve();
 
   constructor(private deps: TerminalDeps) {}
 
@@ -113,7 +114,9 @@ export class TerminalController {
         message: opened.message,
         pid: String(opened.pid),
         service_id: opened.service_id,
-        replay_terminal_output: String(opened.replay_terminal_output),
+        // Keep the boolean so Dart's `== true` replay guard works; the bridge
+        // preserves booleans as scalars.
+        replay_terminal_output: opened.replay_terminal_output,
       };
       if (opened.persistent_sessions && opened.persistent_sessions.length > 0) {
         payload.persistent_sessions = opened.persistent_sessions;
@@ -125,24 +128,28 @@ export class TerminalController {
     if (response.data) {
       const data = response.data;
       if (!this.active.has(data.terminal_id)) return;
-      const deliver = async (): Promise<void> => {
-        let bytes = data.data;
-        if (data.compressed) bytes = await decompressZstd(bytes);
+      // Keep output in wire order even when compressed chunks decompress
+      // asynchronously.
+      this.dataQueue = this.dataQueue.then(async () => {
         if (!this.active.has(data.terminal_id)) return;
-        this.deps.events.emit('terminal_response', {
-          type: 'data',
-          terminal_id: String(data.terminal_id),
-          data: bytesToBase64(bytes),
-        });
-      };
-      void deliver().catch((error) => {
-        if (!this.active.has(data.terminal_id)) return;
-        this.deps.events.emit('terminal_response', {
-          type: 'error',
-          terminal_id: String(data.terminal_id),
-          message: error instanceof Error ? error.message : String(error),
-          success: 'false',
-        });
+        try {
+          let bytes = data.data;
+          if (data.compressed) bytes = await decompressZstd(bytes);
+          if (!this.active.has(data.terminal_id)) return;
+          this.deps.events.emit('terminal_response', {
+            type: 'data',
+            terminal_id: String(data.terminal_id),
+            data: bytesToBase64(bytes),
+          });
+        } catch (error) {
+          if (!this.active.has(data.terminal_id)) return;
+          this.deps.events.emit('terminal_response', {
+            type: 'error',
+            terminal_id: String(data.terminal_id),
+            message: error instanceof Error ? error.message : String(error),
+            success: 'false',
+          });
+        }
       });
       return;
     }

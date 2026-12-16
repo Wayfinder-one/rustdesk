@@ -1,5 +1,6 @@
 import { Message, TerminalResponse } from './message';
 import { TerminalController } from './terminal';
+import { dartEventPayload } from './types';
 
 function makeTerminal() {
   const sent: Message[] = [];
@@ -86,4 +87,30 @@ test('invalid terminal sizes and ids are rejected before allocating protocol mes
   expect(() => terminal.open(0, 24, 0)).toThrow('invalid terminal size');
   expect(() => terminal.open(0, 24.5, 80)).toThrow('invalid terminal size');
   expect(sent).toHaveLength(0);
+});
+
+test('opened replay flag and persistent sessions survive Dart event conversion', () => {
+  const { terminal, events } = makeTerminal();
+  terminal.open(0, 24, 80);
+  terminal.receive(
+    TerminalResponse.fromPartial({
+      opened: {
+        terminal_id: 0,
+        success: true,
+        message: 'ok',
+        persistent_sessions: [3, 4],
+        replay_terminal_output: true,
+      },
+    })
+  );
+  expect(events[0].replay_terminal_output).toBe(true);
+  expect(events[0].persistent_sessions).toEqual([3, 4]);
+  const converted = dartEventPayload({
+    replay_terminal_output: true,
+    persistent_sessions: [3, 4],
+    raw: new Uint8Array([1, 2]),
+  });
+  expect(converted.replay_terminal_output).toBe(true);
+  expect(converted.persistent_sessions).toEqual([3, 4]);
+  expect(converted.raw).toBe('[1,2]');
 });

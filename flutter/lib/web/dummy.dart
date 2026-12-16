@@ -1,3 +1,5 @@
+import 'package:flutter_hbb/web/web_terminal_launch.dart';
+
 Future<void> webselectFiles({required bool is_folder}) async {
   throw UnimplementedError("webselectFiles");
 }
@@ -14,3 +16,17 @@ Future<void> webSendLocalFiles(
 }
 
 Future<void> loadLocalTerminalFontIfNeeded() async {}
+
+void webClipboardSendLocal() {
+  throw UnimplementedError("webClipboardSendLocal");
+}
+
+void webClipboardCopyPending() {
+  throw UnimplementedError("webClipboardCopyPending");
+}
+
+void openWebTerminal(String peerId) {
+  throw UnimplementedError("openWebTerminal");
+}
+
+Future<WebTerminalLaunch?> waitForWebTerminalLaunch() async => null;

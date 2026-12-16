@@ -105,6 +105,10 @@ export class ClipboardController {
     }
   }
 
+  get state(): ClipboardState {
+    return { pending: this.pendingText !== '', reason: this.lastReason };
+  }
+
   clear(): void {
     this.pendingText = '';
     this.lastReason = '';

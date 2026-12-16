@@ -13,6 +13,8 @@ import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/shortcut_model.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
+import 'package:flutter_hbb/web/dummy.dart'
+    if (dart.library.html) 'package:flutter_hbb/web/web_unique.dart';
 import 'package:get/get.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -537,6 +539,19 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
         },
         actionId: kShortcutActionSendClipboardKeystrokes));
   }
+  // Web clipboard sync: the browser has no background clipboard watcher, so
+  // local -> remote is an explicit user gesture (Paste) and remote -> local
+  // pending text can be re-written with a user gesture (Update client clipboard).
+  if (isDefaultConn && isWebDesktop && perms['clipboard'] != false) {
+    if (!ffiModel.viewOnly) {
+      v.add(TTextMenu(
+          child: Text(translate('Paste')),
+          onPressed: () => webClipboardSendLocal()));
+    }
+    v.add(TTextMenu(
+        child: Text(translate('Update client clipboard')),
+        onPressed: () => webClipboardCopyPending()));
+  }
   if (isDefaultConn &&
       isWaylandPeer &&
       (mainGetPeerBoolOptionSync(id, kPeerOptionAllowWaylandKeyboard) ||
@@ -623,6 +638,16 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
             onPressed: () => connectWithToken(isTcpTunneling: true)),
       );
     }
+  }
+  if (isDefaultConn &&
+      isWebDesktop &&
+      bind.mainGetBuildinOption(key: kOptionHideToolbarTerminal) != 'Y' &&
+      !isTerminalMenuHidden()) {
+    v.add(
+      TTextMenu(
+          child: Text('${translate('Terminal')} (beta)'),
+          onPressed: () => openWebTerminal(id)),
+    );
   }
   // note
   if (isDefaultConn && !bind.isDisableAccount()) {

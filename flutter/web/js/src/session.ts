@@ -169,6 +169,49 @@ function displayEntryJson(display: PeerInfo['displays'][number]): Record<string,
   return entry;
 }
 
+interface ParsedConnToken {
+  passwordHash?: Uint8Array;
+  sessionId?: string;
+}
+
+/**
+ * An in-memory connection token carries the salted password hash and session
+ * id between tabs of the same page lifetime (matching the native `ConnToken`).
+ * It is never persisted or sent to the rendezvous/relay servers.
+ */
+function parseConnToken(raw: string | undefined): ParsedConnToken {
+  if (!raw) return {};
+  let data: any;
+  try {
+    data = JSON.parse(raw);
+  } catch (_) {
+    return {};
+  }
+  if (!data || typeof data !== 'object') return {};
+  const result: ParsedConnToken = {};
+  if (Array.isArray(data.password) && data.password.length > 0) {
+    const bytes = new Uint8Array(data.password.length);
+    let valid = true;
+    for (let i = 0; i < data.password.length; i++) {
+      const byte = data.password[i];
+      if (!Number.isInteger(byte) || byte < 0 || byte > 255) {
+        valid = false;
+        break;
+      }
+      bytes[i] = byte;
+    }
+    if (valid && bytes.length > 0) result.passwordHash = bytes;
+  }
+  const sid = data.session_id;
+  if (
+    (typeof sid === 'number' && Number.isFinite(sid) && sid > 0) ||
+    (typeof sid === 'string' && /^[0-9]+$/.test(sid) && sid !== '0')
+  ) {
+    result.sessionId = String(sid);
+  }
+  return result;
+}
+
 export class RustDeskSession {
   state: SessionState = 'idle';
   private generation = 0;
@@ -241,10 +284,18 @@ export class RustDeskSession {
             pending: String(state.pending),
             reason: state.reason,
           });
+          if (state.pending && state.reason === 'permission') {
+            this.emit('toast', {
+              type: 'info',
+              text: 'Clipboard permission is needed. Use the toolbar "Update client clipboard" action to copy the received text.',
+              dur_msec: 5000,
+            });
+          }
         },
         isAllowed: () =>
           this.permissions.get('clipboard') !== false &&
-          !this.storeFlag('disable-clipboard'),
+          !this.storeFlag('disable-clipboard') &&
+          this.toggles.get('view-only') !== true,
       });
     this.files =
       deps.files ??
@@ -272,14 +323,17 @@ export class RustDeskSession {
     const generation = ++this.generation;
     this.request = { ...request };
     this.hash = undefined;
-    this.passwordHash = undefined;
+    const token = parseConnToken(request.connToken);
+    this.passwordHash = token.passwordHash;
     this.peerInfo = undefined;
     this.displays.clear();
     this.currentDisplay = 0;
     this.permissions.clear();
     this.videoFailureReported = false;
     this.state = 'resolving';
-    this.connectionSessionId = String(Date.now() * 1000 + Math.floor(Math.random() * 1000));
+    this.connectionSessionId =
+      token.sessionId ??
+      String(Date.now() * 1000 + Math.floor(Math.random() * 1000));
     this.closeTransports();
     try {
       const endpoints = serverEndpoints(this.deps.store);
@@ -302,7 +356,9 @@ export class RustDeskSession {
           nat_type: NatType.SYMMETRIC,
           version: WEB_CLIENT_VERSION,
           force_relay: true,
-          token: request.connToken ?? '',
+          // A ConnToken is a local, in-memory credential handoff; it must
+          // never be sent to the rendezvous server as `PunchHoleRequest.token`.
+          token: '',
           switch_code: request.switchUuid ?? '',
         },
       });
@@ -456,7 +512,16 @@ export class RustDeskSession {
 
   getCommon(key: 'login_method' | 'conn_token' | string): string {
     if (key === 'login_method') return this.request?.loginMethod ?? '';
-    if (key === 'conn_token') return this.common.get('conn_token') ?? '';
+    if (key === 'conn_token') {
+      if (!this.passwordHash || this.passwordHash.length === 0) return '';
+      // Same shape as the native ConnToken: only the salted password hash
+      // and the connection's session id, kept in memory for this page.
+      return JSON.stringify({
+        password: Array.from(this.passwordHash),
+        password_source: 'Undefined',
+        session_id: Number(this.connectionSessionId) || 0,
+      });
+    }
     return this.common.get(key) ?? '';
   }
 
@@ -612,6 +677,18 @@ export class RustDeskSession {
         return '';
       case 'input_os_password':
         return this.input.inputOsPassword(String(value ?? ''));
+      case 'clipboard_send_local':
+        void this.clipboard.sendLocal().catch((error) => {
+          this.reportFeatureError('Clipboard Error', errorText(error));
+        });
+        return '';
+      case 'clipboard_copy_pending':
+        void this.clipboard.copyPendingToLocal().catch((error) => {
+          this.reportFeatureError('Clipboard Error', errorText(error));
+        });
+        return '';
+      case 'clipboard_state':
+        return JSON.stringify(this.clipboard.state);
       case 'read_remote_dir': {
         const data = parseJson(value);
         this.files.readRemoteDir(String(data.path ?? ''), boolValue(data.include_hidden));
@@ -1045,6 +1122,14 @@ export class RustDeskSession {
     const password = this.request?.password ?? '';
     if (password) {
       this.login(password);
+    } else if (this.passwordHash && this.passwordHash.length > 0) {
+      // Continuing a session handed over through an in-memory ConnToken: the
+      // password was already salted for this peer when the token was minted.
+      this.sendLoginRequest(
+        passwordForChallenge(this.passwordHash, this.hash.challenge),
+        '',
+        ''
+      );
     } else {
       this.emit('msgbox', {
         type: 'input-password',
@@ -1064,7 +1149,10 @@ export class RustDeskSession {
     if (error) {
       if (error === 'Empty Password' || error === 'Wrong Password') {
         this.passwordHash = undefined;
-        if (this.request) this.request.password = '';
+        if (this.request) {
+          this.request.password = '';
+          this.request.connToken = undefined;
+        }
       }
       this.emit('msgbox', this.loginErrorMsgbox(error));
       if (error === 'No Password Access') this.state = 'waiting_approval';
@@ -1347,6 +1435,12 @@ export class RustDeskSession {
     format: ClipboardFormat;
   }): void {
     if (clip.format !== ClipboardFormat.Text) return;
+    if (
+      this.toggles.get('view-only') === true ||
+      this.storeFlag('disable-clipboard')
+    ) {
+      return;
+    }
     void this.clipboard.receiveRemote(clip.content, clip.compress).catch((error) => {
       console.warn('Clipboard write failed', error);
     });

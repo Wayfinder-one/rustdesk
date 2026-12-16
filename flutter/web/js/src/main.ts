@@ -1,7 +1,9 @@
+import { initTerminalBootstrap } from './bootstrap';
 import { ConfigStore } from './config';
 import { DartEventDispatcher, installBridge } from './bridge';
 import { WebRuntime } from './runtime';
 import { RustDeskSession } from './session';
+import { installShortcutMatcher } from './shortcut_matcher';
 
 const store = new ConfigStore(window.localStorage, window.sessionStorage);
 const dispatcher = new DartEventDispatcher();
@@ -12,6 +14,12 @@ const runtime = new WebRuntime(
 );
 
 installBridge(runtime, dispatcher);
+installShortcutMatcher();
+try {
+  initTerminalBootstrap();
+} catch (error) {
+  console.warn('Terminal bootstrap failed', error);
+}
 
 window.addEventListener('blur', () => runtime.releaseAll());
 document.addEventListener('visibilitychange', () => {

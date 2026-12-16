@@ -1,3 +1,4 @@
+import { openTerminalPage, TerminalLaunchCredentials } from './bootstrap';
 import { ConfigStore, serverEndpoints } from './config';
 import {
   Session,
@@ -50,6 +51,8 @@ const SESSION_COMMANDS = new Set([
   'restart',
   'common',
   'select_files',
+  'clipboard_send_local',
+  'clipboard_copy_pending',
   'open_terminal',
   'send_terminal_input',
   'resize_terminal',
@@ -65,6 +68,7 @@ const SESSION_GETTERS = new Set([
   'login_method',
   'conn_session_id',
   'enable_trusted_devices',
+  'clipboard_state',
 ]);
 
 const DEFAULT_SESSION_OPTIONS: Record<string, string> = {
@@ -244,6 +248,7 @@ export class WebRuntime {
       return '';
     }
     if (name === 'query_onlines') return '';
+    if (name === 'open_terminal_page') return this.openTerminalTab(value);
     if (SESSION_COMMANDS.has(name)) {
       return this.requireSession(name).handle(name, value);
     }
@@ -393,6 +398,71 @@ export class WebRuntime {
       throw new Error(`No active Web session for command: ${command}`);
     }
     return this.current;
+  }
+
+  private openTerminalTab(value: unknown): string {
+    const peerId = typeof value === 'string' ? value : '';
+    if (!peerId) {
+      this.reportTerminalOpenError(
+        'Unable to open a new terminal tab because no remote ID was provided.'
+      );
+      return '';
+    }
+    if (!this.current) {
+      this.reportTerminalOpenError(
+        'Unable to open a new terminal tab because there is no active remote session.'
+      );
+      return '';
+    }
+    let opened = false;
+    try {
+      opened = openTerminalPage(
+        peerId,
+        this.getTerminalLaunchCredentials(this.current)
+      );
+    } catch (_) {
+      opened = false;
+    }
+    if (!opened) {
+      this.reportTerminalOpenError(
+        'Unable to open a new terminal tab. Please allow pop-ups for this site and try again.'
+      );
+    }
+    return '';
+  }
+
+  private getTerminalLaunchCredentials(
+    session: Session
+  ): TerminalLaunchCredentials {
+    const source = session as Session & {
+      getTerminalLaunchCredentials?: () => Partial<TerminalLaunchCredentials>;
+    };
+    if (typeof source.getTerminalLaunchCredentials !== 'function') {
+      return { password: '', loginMethod: '' };
+    }
+    try {
+      const credentials = source.getTerminalLaunchCredentials();
+      return {
+        password:
+          typeof credentials?.password === 'string' ? credentials.password : '',
+        loginMethod:
+          typeof credentials?.loginMethod === 'string'
+            ? credentials.loginMethod
+            : '',
+      };
+    } catch (_) {
+      return { password: '', loginMethod: '' };
+    }
+  }
+
+  private reportTerminalOpenError(text: string): void {
+    this.events?.emit('msgbox', {
+      type: 'error',
+      title: 'Terminal Error',
+      text,
+      link: '',
+      hasRetry: '',
+    });
   }
 
   private reportError(error: unknown): void {

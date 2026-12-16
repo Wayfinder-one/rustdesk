@@ -68,6 +68,7 @@ interface TransferJobState {
     compressed: boolean;
   }>;
   writing: boolean;
+  writeDrain?: Promise<void>;
   lastProgressAt: number;
   lastProgressBytes: number;
   uploadTask?: Promise<void>;
@@ -114,6 +115,7 @@ function entriesToJson(entries: FileEntry[]): Array<Record<string, unknown>> {
 export class FileTransferSession {
   private jobs = new Map<number, TransferJobState>();
   private cancelledIds = new Set<number>();
+  private ackedUploadDone = new Set<number>();
   private closed = false;
   private now: () => number;
 
@@ -209,6 +211,7 @@ export class FileTransferSession {
     }
     if (this.closed) throw new Error('File transfer session is closed');
     this.cancelledIds.delete(id);
+    this.ackedUploadDone.delete(id);
     const isDownload = request.isRemote === true;
     if (isDownload) {
       validatePath(request.path ?? '', 'remote path');
@@ -238,16 +241,18 @@ export class FileTransferSession {
       throw new Error('No local files selected for upload');
     }
     const source = await this.deps.resolveUpload(request);
-    if (!source.files || source.files.length === 0) {
+    const directoryUpload = source.isDirectory === true;
+    if ((!source.files || source.files.length === 0) && !directoryUpload) {
       throw new Error('No local files selected for upload');
     }
+    if (directoryUpload) this.emitUploadEmptyDirs(request, source);
     const files: FileEntry[] = source.isDirectory
       ? source.files.map((file) => ({
           entry_type: FILE,
           name: file.relativePath,
           is_hidden: false,
           size: file.size,
-          modified_time: 0,
+          modified_time: file.modifiedTime ?? 0,
         }))
       : [
           {
@@ -255,13 +260,13 @@ export class FileTransferSession {
             name: '',
             is_hidden: false,
             size: source.files[0].size,
-            modified_time: 0,
+            modified_time: source.files[0].modifiedTime ?? 0,
           },
         ];
     const job = this.createJob({
       id,
       direction: 'upload',
-      path: request.path ?? source.files[0].name,
+      path: request.path ?? source.files[0]?.name ?? '',
       to: request.to ?? '',
       fileNum: request.fileNum ?? 0,
       includeHidden: !!request.includeHidden,
@@ -394,8 +399,14 @@ export class FileTransferSession {
       if (response.done) {
         const done = response.done;
         const job = this.jobs.get(done.id);
-        if (job) void this.finishDownload(job, done.file_num);
-        else {
+        if (job) {
+          // Upload jobs receive an echo of our own final FileResponse.done
+          // (the server's CM writes then reports done). runUpload is the one
+          // that reports upload completion; only downloads finish here.
+          if (job.direction === 'download') void this.finishDownload(job, done.file_num);
+        } else if (this.ackedUploadDone.has(done.id)) {
+          this.ackedUploadDone.delete(done.id);
+        } else {
           this.emit('job_done', {
             id: String(done.id),
             file_num: String(done.file_num),
@@ -493,6 +504,34 @@ export class FileTransferSession {
     });
   }
 
+  /**
+   * Browser folder uploads skip Flutter's native empty-directory walk. Report
+   * the selected folder's empty directories through the existing
+   * `send_emptry_dirs` global-event handler, with paths relative to the
+   * current remote directory and prefixed by the selected folder name.
+   */
+  private emitUploadEmptyDirs(request: TransferRequest, source: UploadSource): void {
+    const dirs: string[] = [];
+    let prefix = (request.path ?? '').trim().replace(/[\\/]+$/, '');
+    if (!prefix && request.to) {
+      const parts = request.to.split(/[\\/]/).filter(Boolean);
+      prefix = parts.length > 0 ? parts[parts.length - 1] : '';
+    }
+    for (const dir of source.emptyDirs ?? []) {
+      const cleaned = String(dir ?? '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      if (!cleaned) continue;
+      dirs.push(prefix ? `${prefix}/${cleaned}` : cleaned);
+    }
+    // A selected folder that contains no files other than its own empty
+    // directory still has to exist on the remote side.
+    if (source.files.length === 0 && dirs.length === 0 && prefix) {
+      dirs.push(prefix);
+    }
+    if (dirs.length > 0) {
+      this.emit('send_emptry_dirs', { dirs: JSON.stringify(dirs) });
+    }
+  }
+
   private async sendConfirm(
     id: number,
     fileNum: number,
@@ -535,6 +574,7 @@ export class FileTransferSession {
         await this.uploadFileContents(job, index, local);
       }
       if (job.status !== 'cancelled') {
+        this.ackedUploadDone.add(job.id);
         await this.send({
           file_response: { done: { id: job.id, file_num: job.files.length } },
         });
@@ -690,7 +730,7 @@ export class FileTransferSession {
   private kickDownloadWrites(job: TransferJobState): void {
     if (job.writing) return;
     job.writing = true;
-    void (async () => {
+    const run = (async () => {
       try {
         while (job.blocks.length > 0 && job.status !== 'cancelled') {
           const block = job.blocks[0];
@@ -703,12 +743,12 @@ export class FileTransferSession {
             job.blocks.shift();
             continue;
           }
-          job.blocks.shift();
+          job.currentFile = block.fileNum;
           let data = block.data;
           if (block.compressed) data = await decompressZstd(data);
           await writer.write(data);
+          job.blocks.shift();
           job.finished += data.length;
-          job.currentFile = block.fileNum;
           this.emitProgress(job, block.fileNum);
         }
       } catch (error) {
@@ -721,11 +761,31 @@ export class FileTransferSession {
         }
       } finally {
         job.writing = false;
-        if (job.blocks.length > 0 && job.status === 'active') {
-          this.kickDownloadWrites(job);
-        }
+        job.writeDrain = undefined;
       }
     })();
+    job.writeDrain = run;
+    void run;
+  }
+
+  /** Wait until every queued download block has been written to its writer. */
+  private async waitForDownloadWrites(job: TransferJobState): Promise<void> {
+    while (job.writing || job.blocks.length > 0) {
+      if (job.status !== 'active' && job.status !== 'pending') return;
+      const drain = job.writeDrain;
+      if (drain) {
+        await drain.catch(() => {});
+        continue;
+      }
+      if (!job.writing && job.blocks.length > 0) {
+        const before = job.blocks.length;
+        this.kickDownloadWrites(job);
+        if (job.writeDrain) await job.writeDrain.catch(() => {});
+        if (job.blocks.length >= before && !job.writing) break;
+        continue;
+      }
+      break;
+    }
   }
 
   private async failDownloadJob(
@@ -741,6 +801,11 @@ export class FileTransferSession {
       err: message,
     });
     try {
+      await this.deps.sink?.abortJob?.(job.id);
+    } catch (_) {
+      // The picked destination handle may already be gone.
+    }
+    try {
       await this.send({ file_action: { cancel: { id: job.id } } });
     } catch (_) {
       // The connection may already be gone; the local job error is what matters.
@@ -749,10 +814,8 @@ export class FileTransferSession {
   }
 
   private async finishDownload(job: TransferJobState, fileNum: number): Promise<void> {
-    if (job.writing) {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    }
-    if (job.status === 'cancelled') return;
+    await this.waitForDownloadWrites(job);
+    if (job.status !== 'active' && job.status !== 'pending') return;
     for (const [, writer] of job.writers) {
       try {
         await writer.close();
@@ -769,6 +832,11 @@ export class FileTransferSession {
       file_num: String(fileNum),
     });
     this.jobs.delete(job.id);
+    try {
+      await this.deps.sink?.abortJob?.(job.id);
+    } catch (_) {
+      // Releasing the picked directory handle is best effort.
+    }
   }
 
   private async abortJobWriters(job: TransferJobState): Promise<void> {

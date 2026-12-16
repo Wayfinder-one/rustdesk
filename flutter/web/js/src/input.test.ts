@@ -99,6 +99,17 @@ test('lock modes add CapsLock only for letters and Ctrl+Alt+Del uses the dedicat
   expect(sent[3].key_event?.control_key).toBe(ControlKey.LockScreen);
 });
 
+test('lock modes cover the punctuation letters and numpad operators the Rust client includes', () => {
+  const { input, sent } = makeInput();
+  input.setPeerPlatform('Windows');
+  input.sendFlutterKey(key('BracketLeft', 0x2f, true, 2));
+  expect(sent[0].key_event?.modifiers).toContain(ControlKey.CapsLock);
+  input.sendFlutterKey(key('NumpadAdd', 0x57, true, 4));
+  expect(sent[1].key_event?.modifiers).toContain(ControlKey.NumLock);
+  input.sendFlutterKey(key('NumpadEnter', 0x58, true, 4));
+  expect(sent[2].key_event?.modifiers).not.toContain(ControlKey.NumLock);
+});
+
 test('legacy key names, unicode packets and input strings encode current KeyEvent fields', () => {
   const { input, sent } = makeInput();
   input.sendInputKey(JSON.stringify({ name: 'VK_CONTROL', down: 'true', ctrl: 'true' }));
