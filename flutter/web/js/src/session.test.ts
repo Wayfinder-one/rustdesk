@@ -79,9 +79,12 @@ interface Fixture {
   signedId: Message;
 }
 
-async function createFixture(): Promise<Fixture> {
+async function createFixture(
+  configureStore?: (store: ConfigStore) => void
+): Promise<Fixture> {
   await sodium.ready;
   const store = new ConfigStore(new MemoryStorage(), new MemoryStorage());
+  configureStore?.(store);
   const serverKeys = sodium.crypto_sign_keypair();
   const peerSign = sodium.crypto_sign_keypair();
   const peerBox = sodium.crypto_box_keypair();
@@ -827,5 +830,39 @@ test('Web quality monitor reports connection transport, latency and live stats',
   expect(live.speed).toMatch(/^\d+\.\d{2}kB\/s$/);
   expect(() => JSON.parse(String(live.fps))).not.toThrow();
   fixture.session.handle('option:toggle', 'show-quality-monitor');
+  fixture.session.close();
+});
+
+
+test('saved Show quality monitor default enables monitoring for a new Web session', async () => {
+  const fixture = await createFixture((store) => {
+    store.set(
+      'option:user:default',
+      JSON.stringify({ name: 'show_quality_monitor', value: 'Y' })
+    );
+  });
+  const connected = await connect(fixture, {
+    kind: 'desktop',
+    password: '',
+    loginMethod: '',
+  });
+  expect(fixture.session.handle('get_option_toggle', 'show-quality-monitor')).toBe(
+    true
+  );
+  await peerSend(connected, { login_response: { peer_info: twoDisplays() } });
+  await waitUntil(() => fixture.session.state === 'ready');
+  await peerSend(connected, {
+    test_delay: { from_client: false, last_delay: 12, target_bitrate: 1800 },
+  });
+  await waitUntil(() =>
+    fixture.events.some(
+      (event) => event.name === 'update_quality_status' && event.delay === '12'
+    )
+  );
+  expect(
+    fixture.events.find(
+      (event) => event.name === 'update_quality_status' && event.delay === '12'
+    )
+  ).toMatchObject({ delay: '12', target_bitrate: '1800' });
   fixture.session.close();
 });

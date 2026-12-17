@@ -250,6 +250,9 @@ export class RustDeskSession {
   private readonly quality: QualityStats;
 
   constructor(private deps: SessionDeps) {
+    if (deps.store.get('option:user:default', 'show_quality_monitor') === 'Y') {
+      this.toggles.set('show-quality-monitor', true);
+    }
     this.quality = new QualityStats({
       emit: (fields) => this.emit('update_quality_status', { ...fields }),
     });
