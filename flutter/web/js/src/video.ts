@@ -14,6 +14,8 @@ export interface VideoPipelineOptions {
   onFrame?: (display: number, frame: any) => void;
   /** Test seam: receive RGBA bytes from the fallback path. */
   onRgba?: (display: number, rgba: Uint8Array) => void;
+  /** Called once for every decoded frame handed to a renderer. */
+  onDelivered?: (display: number) => void;
   /** Test seam: convert a VideoFrame to RGBA without OffscreenCanvas. */
   frameToRgba?: (frame: any) => Promise<Uint8Array>;
 }
@@ -238,6 +240,11 @@ export class VideoPipeline {
       return;
     }
     this.failures.set(display, 0);
+    try {
+      this.options.onDelivered?.(display);
+    } catch (_) {
+      // Quality counters must never break frame delivery.
+    }
     if (this.options.onFrame) {
       try {
         this.options.onFrame(display, frame);

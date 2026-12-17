@@ -765,3 +765,67 @@ test('a saved password logs in automatically without a password prompt', async (
   });
   expect(fixture.store.peers.getPasswordHash(peerId)).toEqual(savedHash);
 });
+
+
+test('Web quality monitor reports connection transport, latency and live stats', async () => {
+  const fixture = await createFixture();
+  const connected = await connect(fixture, {
+    kind: 'desktop',
+    password: '',
+    loginMethod: '',
+  });
+  await peerSend(connected, { login_response: { peer_info: twoDisplays() } });
+  await waitUntil(() => fixture.session.state === 'ready');
+  expect(fixture.events.find((event) => event.name === 'connection_ready')).toMatchObject({
+    secure: 'true',
+    direct: 'false',
+    stream_type: 'WebSocket',
+  });
+  expect(
+    fixture.session.handle('option:toggle', 'show-quality-monitor')
+  ).toBe(true);
+  await peerSend(connected, {
+    test_delay: { from_client: false, last_delay: 23, target_bitrate: 1500 },
+  });
+  await waitUntil(() =>
+    fixture.events.some(
+      (event) => event.name === 'update_quality_status' && event.delay === '23'
+    )
+  );
+  expect(
+    fixture.events.find(
+      (event) => event.name === 'update_quality_status' && event.delay === '23'
+    )
+  ).toMatchObject({ delay: '23', target_bitrate: '1500' });
+
+  let echo: any;
+  for (let i = 0; i < 8 && !echo?.test_delay; i++) {
+    echo = await connected.reader.next();
+  }
+  expect(echo?.test_delay).toMatchObject({
+    from_client: false,
+    last_delay: 23,
+    target_bitrate: 1500,
+  });
+
+  await waitUntil(
+    () =>
+      fixture.events.some(
+        (event) =>
+          event.name === 'update_quality_status' &&
+          typeof event.speed === 'string'
+      ),
+    2500
+  );
+  const live = fixture.events
+    .filter(
+      (event) =>
+        event.name === 'update_quality_status' &&
+        typeof event.speed === 'string'
+    )
+    .at(-1)!;
+  expect(live.speed).toMatch(/^\d+\.\d{2}kB\/s$/);
+  expect(() => JSON.parse(String(live.fps))).not.toThrow();
+  fixture.session.handle('option:toggle', 'show-quality-monitor');
+  fixture.session.close();
+});

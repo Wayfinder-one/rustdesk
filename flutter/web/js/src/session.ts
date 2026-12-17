@@ -33,6 +33,7 @@ import { BrowserFilePicker, BrowserFileSink } from './browser_files';
 import { FileTransferSession, UploadSource } from './file_transfer';
 import { InputController } from './input';
 import { TerminalController } from './terminal';
+import { QualityStats } from './quality_stats';
 import { VideoPipeline } from './video';
 import {
   SessionEventSink,
@@ -246,8 +247,12 @@ export class RustDeskSession {
   private remember = false;
   private savedPasswordTried = false;
   private lastCustomFps = 30;
+  private readonly quality: QualityStats;
 
   constructor(private deps: SessionDeps) {
+    this.quality = new QualityStats({
+      emit: (fields) => this.emit('update_quality_status', { ...fields }),
+    });
     this.video =
       deps.video ??
       new VideoPipeline({
@@ -259,6 +264,7 @@ export class RustDeskSession {
         reportError: (message) => {
           this.reportFeatureError('Video Error', message);
         },
+        onDelivered: (display) => this.quality.addFrame(display),
       });
     this.input =
       deps.input ?? new InputController({ send: (message) => void this.send(message) });
@@ -311,6 +317,8 @@ export class RustDeskSession {
 
   async start(request: SessionRequest): Promise<void> {
     const generation = ++this.generation;
+    this.quality.stop();
+    this.quality.reset();
     this.request = { ...request };
     this.hash = undefined;
     this.remember = this.deps.store.peers.hasPassword(request.peerId);
@@ -440,7 +448,7 @@ export class RustDeskSession {
       this.emit('connection_ready', {
         secure: 'true',
         direct: 'false',
-        stream_type: 'relay',
+        stream_type: 'WebSocket',
       });
       this.startReceiveLoop(generation, queue);
     } catch (error) {
@@ -468,6 +476,8 @@ export class RustDeskSession {
     this.generation++;
     this.state = 'closed';
     this.closeTransports();
+    this.quality.stop();
+    this.quality.reset();
     this.video.close();
     this.input.releaseAll();
     this.input.setLayout(undefined);
@@ -539,7 +549,13 @@ export class RustDeskSession {
       return;
     }
     if (message.test_delay) {
-      if (!message.test_delay.from_client) void this.send(message);
+      if (!message.test_delay.from_client) {
+        this.quality.setTestDelay(
+          intValue(message.test_delay.last_delay),
+          intValue(message.test_delay.target_bitrate)
+        );
+        void this.send(message);
+      }
       return;
     }
     if (message.video_frame) {
@@ -964,6 +980,10 @@ export class RustDeskSession {
   toggleOption(name: string): boolean {
     const value = !this.toggles.get(name);
     this.toggles.set(name, value);
+    if (name === 'show-quality-monitor') {
+      if (value) this.quality.start();
+      else this.quality.stop();
+    }
     if (name === 'view-only') {
       if (value) {
         this.sendOptionMessage({
@@ -1116,6 +1136,7 @@ export class RustDeskSession {
             this.closeTransports();
             return;
           }
+          this.quality.addBytes(plaintext.length);
           let message: Message;
           try {
             message = Message.decode(plaintext);
@@ -1363,6 +1384,9 @@ export class RustDeskSession {
     this.rememberPeerLogin(peerInfo);
     this.peerInfo = peerInfo;
     this.state = 'ready';
+    if (this.toggles.get('show-quality-monitor') === true) {
+      this.quality.start();
+    }
     this.input.setPeerPlatform(peerInfo.platform || '');
     this.displays.clear();
     peerInfo.displays.forEach((display, index) => {
@@ -1783,6 +1807,7 @@ export class RustDeskSession {
     const display = intValue(frame.display, 0);
     const processFrames = (container: any, codec: 'vp9' | 'vp8'): void => {
       if (!container) return;
+      this.quality.setCodec(codec);
       for (const encoded of container.frames ?? []) {
         this.video.accept({
           display,
@@ -1951,6 +1976,7 @@ export class RustDeskSession {
   }
 
   private reportConnectionError(text: string): void {
+    this.quality.stop();
     this.emit('msgbox', {
       type: 'error',
       title: 'Connection Error',

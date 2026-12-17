@@ -34,6 +34,7 @@ function makePipeline(options: {
   onFrame?: jest.Mock;
   frameToRgba?: jest.Mock;
   onRgba?: jest.Mock;
+  onDelivered?: jest.Mock;
 } = {}): VideoPipeline {
   const decoders = options.decoders ?? [];
   return new VideoPipeline({
@@ -41,6 +42,7 @@ function makePipeline(options: {
     reportError: options.reportError,
     onFrame: options.onFrame,
     onRgba: options.onRgba,
+    onDelivered: options.onDelivered,
     frameToRgba: options.frameToRgba,
     decoderFactory: (init, config) => {
       const decoder = new FakeDecoder(init);
@@ -170,4 +172,18 @@ test('only vp9 and vp8 codec configs are constructed', () => {
   expect(() =>
     pipeline.accept(packet({ codec: 'av1' as never }))
   ).toThrow('Unsupported codec');
+});
+
+
+test('decoded frames notify delivery counters once each', () => {
+  const decoders: FakeDecoder[] = [];
+  const onDelivered = jest.fn();
+  const onFrame = jest.fn();
+  const pipeline = makePipeline({ decoders, onDelivered, onFrame });
+  pipeline.accept(packet());
+  decoders[0].emitOutput({ close: jest.fn() });
+  decoders[0].emitOutput({ close: jest.fn() });
+  expect(onDelivered).toHaveBeenCalledTimes(2);
+  expect(onDelivered).toHaveBeenCalledWith(0);
+  expect(onFrame).toHaveBeenCalledTimes(2);
 });
