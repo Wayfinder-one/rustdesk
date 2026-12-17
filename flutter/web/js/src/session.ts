@@ -34,6 +34,11 @@ import { FileTransferSession, UploadSource } from './file_transfer';
 import { InputController } from './input';
 import { TerminalController } from './terminal';
 import { QualityStats } from './quality_stats';
+import {
+  LocalCandidateHandler,
+  WebRtcOfferer,
+  canonicalDtlsFingerprint,
+} from './webrtc_transport';
 import { VideoPipeline } from './video';
 import {
   SessionEventSink,
@@ -59,6 +64,7 @@ export interface SessionDeps {
   store: ConfigStore;
   events: SessionEventSink;
   transportFactory?: (url: string) => SessionTransport;
+  webRtcFactory?: (onLocalCandidate: LocalCandidateHandler) => Promise<WebRtcOfferer>;
   video?: VideoPipeline;
   input?: InputController;
   clipboard?: ClipboardController;
@@ -150,6 +156,36 @@ function connTypeFor(kind: SessionRequest['kind']): ConnType {
   if (kind === 'file') return ConnType.FILE_TRANSFER;
   if (kind === 'terminal') return ConnType.TERMINAL;
   return ConnType.DEFAULT_CONN;
+}
+
+type Outcome<T> = { ok: true; value: T } | { ok: false; error: unknown };
+
+function outcome<T>(promise: Promise<T>): Promise<Outcome<T>> {
+  return promise.then(
+    (value) => ({ ok: true, value }) as Outcome<T>,
+    (error) => ({ ok: false, error }) as Outcome<T>
+  );
+}
+
+async function within<T>(
+  promise: Promise<Outcome<T>>,
+  ms: number
+): Promise<Outcome<T> | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), ms);
+  });
+  const result = await Promise.race([promise, expired]);
+  if (timer) clearTimeout(timer);
+  return result;
+}
+
+interface TransportSelection {
+  transport: SessionTransport;
+  queue: AsyncQueue<Uint8Array>;
+  first?: Uint8Array;
+  webRtc?: WebRtcOfferer;
+  direct: boolean;
 }
 
 function displayEntryJson(display: PeerInfo['displays'][number]): Record<string, unknown> {
@@ -248,6 +284,9 @@ export class RustDeskSession {
   private savedPasswordTried = false;
   private lastCustomFps = 30;
   private readonly quality: QualityStats;
+  private webRtc?: WebRtcOfferer;
+  private webRtcSelected = false;
+  private readonly candidateResends = new Set<ReturnType<typeof setTimeout>>();
 
   constructor(private deps: SessionDeps) {
     if (deps.store.get('option:user:default', 'show_quality_monitor') === 'Y') {
@@ -320,6 +359,7 @@ export class RustDeskSession {
 
   async start(request: SessionRequest): Promise<void> {
     const generation = ++this.generation;
+    this.webRtcSelected = false;
     this.quality.stop();
     this.quality.reset();
     this.request = { ...request };
@@ -351,6 +391,9 @@ export class RustDeskSession {
       await idTransport.open();
       this.assertGeneration(generation);
 
+      const webRtc = await this.createWebRtcOfferer(request, generation);
+      this.assertGeneration(generation);
+
       const punch = RendezvousMessage.fromPartial({
         punch_hole_request: {
           id: request.peerId,
@@ -363,32 +406,54 @@ export class RustDeskSession {
           // never be sent to the rendezvous server as `PunchHoleRequest.token`.
           token: '',
           switch_code: request.switchUuid ?? '',
+          webrtc_sdp_offer: webRtc?.endpoint ?? '',
         },
       });
       await idTransport.send(RendezvousMessage.encode(punch).finish());
-      const raw = await idQueue.next(CONNECT_TIMEOUT_MS);
+      const initial = await this.readRendezvousWithIce(idQueue, webRtc);
       this.assertGeneration(generation);
-      const rendezvous = RendezvousMessage.decode(raw);
       const relayInfo = await this.resolveRelay(
-        rendezvous,
+        initial.message,
         endpoints.key,
         request,
         generation
       );
-      idQueue.close();
-      idTransport.close();
-      this.idTransport = undefined;
+      let webRtcReady = false;
+      if (webRtc && relayInfo.webRtcAnswer) {
+        try {
+          await webRtc.setAnswer(relayInfo.webRtcAnswer);
+          for (const candidate of initial.candidates) {
+            try {
+              await webRtc.addRemoteCandidate(candidate);
+            } catch (_) {
+              // A single bad candidate must not sink the whole attempt.
+            }
+          }
+          webRtc.startLocalCandidates();
+          webRtcReady = true;
+          this.startWebRtcIceLoop(generation, idQueue, webRtc);
+        } catch (_) {
+          webRtc.close();
+          this.webRtc = undefined;
+        }
+      }
+      if (!webRtcReady) {
+        webRtc?.close();
+        this.webRtc = undefined;
+        idQueue.close();
+        idTransport.close();
+        this.idTransport = undefined;
+      }
 
       this.state = 'relaying';
       const relay = this.createTransport(endpoints.relayWs);
       this.relay = relay;
-      const queue = new AsyncQueue<Uint8Array>();
+      let queue = new AsyncQueue<Uint8Array>();
       this.queue = queue;
       relay.onMessage = (bytes) => queue.push(bytes);
-      relay.onClose = () => {
-        queue.close(new Error('Connection closed'));
-        if (generation === this.generation) this.handleTransportClosed(generation);
-      };
+      // During the transport race a relay close only drains the queue; the
+      // final error is reported once by selectTransport or the chosen transport.
+      relay.onClose = () => queue.close(new Error('Connection closed'));
       await relay.open();
       this.assertGeneration(generation);
       await relay.send(
@@ -404,8 +469,33 @@ export class RustDeskSession {
         ).finish()
       );
 
+      const selection = await this.selectTransport(
+        relay,
+        queue,
+        webRtcReady ? webRtc : undefined
+      );
+      this.assertGeneration(generation);
+      this.webRtcSelected = selection.webRtc !== undefined;
+      this.relay = selection.transport;
+      this.relay.onClose = () => {
+        selection.queue.close(new Error('Connection closed'));
+        if (generation === this.generation) this.handleTransportClosed(generation);
+      };
+      if (this.webRtcSelected) {
+        relay.close();
+        queue = selection.queue;
+        this.queue = queue;
+      } else {
+        webRtc?.close();
+        this.webRtc = undefined;
+        this.queue = queue;
+      }
+      idQueue.close();
+      idTransport.close();
+      this.idTransport = undefined;
+
       this.state = 'securing';
-      const first = await queue.next(CONNECT_TIMEOUT_MS);
+      const first = selection.first ?? (await queue.next(CONNECT_TIMEOUT_MS));
       this.assertGeneration(generation);
       let signedMessage: Message;
       try {
@@ -422,10 +512,17 @@ export class RustDeskSession {
         throw new Error('Handshake failed: invalid peer box public key');
       }
       this.verifiedPeer = peer;
+      if (selection.webRtc) {
+        const signed = canonicalDtlsFingerprint(peer.dtlsFingerprint);
+        const actual = canonicalDtlsFingerprint(selection.webRtc.remoteFingerprint);
+        if (signed !== actual) {
+          throw new Error('WebRTC DTLS fingerprint not bound to peer identity');
+        }
+      }
       const exchange = await createSymmetricKeyMsg(peer.pk);
       const advertised = peer.kxVersion;
-      const picked = Math.min(advertised, 1);
-      await relay.send(
+      const picked = selection.webRtc ? 0 : Math.min(advertised, 1);
+      await this.relay.send(
         Message.encode(
           Message.fromPartial({
             public_key: {
@@ -436,7 +533,10 @@ export class RustDeskSession {
           })
         ).finish()
       );
-      if (picked === 0) {
+      if (selection.webRtc) {
+        // WebRTC business data is encrypted by DTLS; no SessionCipher layer.
+        this.cipher = undefined;
+      } else if (picked === 0) {
         this.cipher = await SessionCipher.create(exchange.key);
       } else {
         this.cipher = await SessionCipher.createSplit(exchange.key, true, {
@@ -450,12 +550,19 @@ export class RustDeskSession {
       this.state = 'authenticating';
       this.emit('connection_ready', {
         secure: 'true',
-        direct: 'false',
-        stream_type: 'WebSocket',
+        direct: String(selection.direct),
+        stream_type: selection.webRtc ? 'WebRTC' : 'WebSocket',
       });
       this.startReceiveLoop(generation, queue);
     } catch (error) {
       if (generation !== this.generation) throw new Error('stale session');
+      if (this.webRtcSelected) {
+        // The WebRTC identity/security binding failed. Retry once with a
+        // brand-new relay-only rendezvous so the consumed uuid is never reused.
+        this.webRtcSelected = false;
+        this.closeTransports();
+        return this.start({ ...request, forceRelay: true });
+      }
       this.state = 'error';
       this.reportConnectionError(errorText(error));
       this.closeTransports();
@@ -1052,12 +1159,167 @@ export class RustDeskSession {
     });
   }
 
+  private async createWebRtcOfferer(
+    request: SessionRequest,
+    generation: number
+  ): Promise<WebRtcOfferer | undefined> {
+    if (request.forceRelay) return undefined;
+    const onLocalCandidate: LocalCandidateHandler = (sessionKey, candidate) => {
+      this.sendWebRtcCandidate(request.peerId, sessionKey, candidate, generation);
+    };
+    try {
+      const offerer = this.deps.webRtcFactory
+        ? await this.deps.webRtcFactory(onLocalCandidate)
+        : await WebRtcOfferer.create({ onLocalCandidate });
+      this.webRtc = offerer;
+      return offerer;
+    } catch (_) {
+      return undefined;
+    }
+  }
+
+  private sendWebRtcCandidate(
+    peerId: string,
+    sessionKey: string,
+    candidate: string,
+    generation: number
+  ): void {
+    const bytes = RendezvousMessage.encode(
+      RendezvousMessage.fromPartial({
+        ice_candidate: { id: peerId, session_key: sessionKey, candidate },
+      })
+    ).finish();
+    const send = (): void => {
+      if (generation !== this.generation) return;
+      const transport = this.idTransport;
+      if (!transport) return;
+      void transport.send(bytes).catch(() => this.webRtc?.close());
+    };
+    send();
+    // The rendezvous hop to the peer can be lossy; one re-send covers it,
+    // mirroring the native controller's single candidate re-send.
+    const timer = setTimeout(() => {
+      this.candidateResends.delete(timer);
+      send();
+    }, 400);
+    this.candidateResends.add(timer);
+  }
+
+  private async readRendezvousWithIce(
+    queue: AsyncQueue<Uint8Array>,
+    offerer: WebRtcOfferer | undefined
+  ): Promise<{ message: RendezvousMessage; candidates: string[] }> {
+    const candidates: string[] = [];
+    for (;;) {
+      const message = RendezvousMessage.decode(await queue.next(CONNECT_TIMEOUT_MS));
+      const ice = message.ice_candidate;
+      if (ice) {
+        if (
+          offerer &&
+          ice.session_key === offerer.sessionKey &&
+          new TextEncoder().encode(ice.candidate).byteLength <= 64 * 1024
+        ) {
+          if (candidates.length === 64) candidates.shift();
+          candidates.push(ice.candidate);
+        }
+        continue;
+      }
+      return { message, candidates };
+    }
+  }
+
+  private startWebRtcIceLoop(
+    generation: number,
+    queue: AsyncQueue<Uint8Array>,
+    offerer: WebRtcOfferer
+  ): void {
+    void (async () => {
+      while (generation === this.generation && this.webRtc === offerer) {
+        let message: RendezvousMessage;
+        try {
+          message = RendezvousMessage.decode(await queue.next());
+        } catch (_) {
+          return;
+        }
+        const ice = message.ice_candidate;
+        if (!ice || ice.session_key !== offerer.sessionKey) continue;
+        try {
+          await offerer.addRemoteCandidate(ice.candidate);
+        } catch (_) {
+          // A single bad candidate must not sink the whole attempt.
+        }
+      }
+    })();
+  }
+
+  private async selectTransport(
+    relay: SessionTransport,
+    relayQueue: AsyncQueue<Uint8Array>,
+    offerer?: WebRtcOfferer
+  ): Promise<TransportSelection> {
+    const relayResult = outcome(relayQueue.next(CONNECT_TIMEOUT_MS));
+    if (!offerer) {
+      const result = await relayResult;
+      if (!result.ok) throw result.error;
+      return { transport: relay, queue: relayQueue, first: result.value, direct: false };
+    }
+
+    const webQueue = new AsyncQueue<Uint8Array>();
+    offerer.onMessage = (bytes) => webQueue.push(bytes);
+    offerer.onClose = () => webQueue.close(new Error('WebRTC closed'));
+    const webResult = outcome(
+      offerer.open().then(async () => ({ direct: await offerer.isDirect() }))
+    );
+    const first = await Promise.race([
+      relayResult.then((result) => ({ source: 'relay' as const, result })),
+      webResult.then((result) => ({ source: 'webrtc' as const, result })),
+    ]);
+
+    if (first.source === 'webrtc') {
+      if (!first.result.ok) {
+        const relayed = await relayResult;
+        if (!relayed.ok) throw first.result.error;
+        return { transport: relay, queue: relayQueue, first: relayed.value, direct: false };
+      }
+      if (first.result.value.direct) {
+        relayQueue.close(new Error('relay abandoned'));
+        return { transport: offerer, queue: webQueue, webRtc: offerer, direct: true };
+      }
+      const relayed = await relayResult;
+      if (relayed.ok) {
+        return { transport: relay, queue: relayQueue, first: relayed.value, direct: false };
+      }
+      relayQueue.close(new Error('relay abandoned'));
+      return { transport: offerer, queue: webQueue, webRtc: offerer, direct: false };
+    }
+
+    if (!first.result.ok) {
+      const web = await webResult;
+      if (web.ok) {
+        relayQueue.close(new Error('relay abandoned'));
+        return { transport: offerer, queue: webQueue, webRtc: offerer, direct: web.value.direct };
+      }
+      throw first.result.error;
+    }
+
+    const web = await within(webResult, 2500);
+    if (web?.ok && web.value.direct) {
+      relayQueue.close(new Error('relay abandoned'));
+      return { transport: offerer, queue: webQueue, webRtc: offerer, direct: true };
+    }
+    return { transport: relay, queue: relayQueue, first: first.result.value, direct: false };
+  }
+
   private createTransport(url: string): SessionTransport {
     if (this.deps.transportFactory) return this.deps.transportFactory(url);
     return new WssTransport(url);
   }
 
   private closeTransports(): void {
+    for (const timer of this.candidateResends) clearTimeout(timer);
+    this.candidateResends.clear();
+    this.webRtc?.close();
+    this.webRtc = undefined;
     this.queue?.close(new Error('Connection closed'));
     this.queue = undefined;
     try {
@@ -1084,7 +1346,7 @@ export class RustDeskSession {
     serverKeyBase64: string,
     request: SessionRequest,
     generation: number
-  ): Promise<{ uuid: string; peerSigningKey: Uint8Array }> {
+  ): Promise<{ uuid: string; peerSigningKey: Uint8Array; webRtcAnswer: string }> {
     const relayResponse = rendezvous.relay_response;
     if (relayResponse) {
       if (relayResponse.refuse_reason) {
@@ -1098,7 +1360,11 @@ export class RustDeskSession {
       const serverKey = serverPublicKeyFromBase64(serverKeyBase64);
       const idpk = await verifySignedId(relayResponse.pk, serverKey);
       if (idpk.id !== request.peerId) throw new Error('Peer identity mismatch');
-      return { uuid: relayResponse.uuid, peerSigningKey: idpk.pk };
+      return {
+        uuid: relayResponse.uuid,
+        peerSigningKey: idpk.pk,
+        webRtcAnswer: relayResponse.webrtc_sdp_answer,
+      };
     }
     const punch = rendezvous.punch_hole_response;
     if (punch) {

@@ -15,6 +15,13 @@ import {
   RendezvousMessage,
 } from './rendezvous';
 import { RustDeskSession, SessionTransport } from './session';
+import { LocalCandidateHandler, WebRtcOfferer } from './webrtc_transport';
+import {
+  ANSWER_FINGERPRINT,
+  FakePeerConnection,
+  setFakeStats,
+  testAnswerEndpoint,
+} from './test_webrtc';
 import { MemoryStorage } from './test_storage';
 import { SessionRequest } from './types';
 
@@ -80,7 +87,8 @@ interface Fixture {
 }
 
 async function createFixture(
-  configureStore?: (store: ConfigStore) => void
+  configureStore?: (store: ConfigStore) => void,
+  webRtcFactory?: (onLocalCandidate: LocalCandidateHandler) => Promise<WebRtcOfferer>
 ): Promise<Fixture> {
   await sodium.ready;
   const store = new ConfigStore(new MemoryStorage(), new MemoryStorage());
@@ -130,6 +138,7 @@ async function createFixture(
       transports.push(transport);
       return transport;
     },
+    webRtcFactory,
   });
   return {
     store,
@@ -865,4 +874,310 @@ test('saved Show quality monitor default enables monitoring for a new Web sessio
     )
   ).toMatchObject({ delay: '12', target_bitrate: '1800' });
   fixture.session.close();
+});
+
+function signedPeerMessage(fixture: Fixture, fingerprint: string): Message {
+  const content = IdPk.encode(
+    IdPk.fromPartial({
+      id: peerId,
+      pk: fixture.peerBox.publicKey,
+      kx_version: 0,
+      dtls_fingerprint: fingerprint,
+    })
+  ).finish();
+  return Message.fromPartial({
+    signed_id: { id: sodium.crypto_sign(content, fixture.peerSign.privateKey) },
+  });
+}
+
+async function startDirect(
+  fixture: Fixture,
+  peer: FakePeerConnection,
+  kind: SessionRequest['kind'] = 'desktop',
+  fingerprint = ANSWER_FINGERPRINT
+): Promise<void> {
+  fixture.relayResponse.relay_response!.webrtc_sdp_answer =
+    testAnswerEndpoint(fingerprint);
+  setFakeStats(peer, 'host');
+  const starting = fixture.session.start({
+    peerId,
+    kind,
+    password: 'correct horse',
+    loginMethod: '',
+  });
+  await waitUntil(
+    () => fixture.transports.length === 1 && fixture.transports[0].sent.length === 1
+  );
+  fixture.transports[0].emit(RendezvousMessage.encode(fixture.relayResponse).finish());
+  await waitUntil(
+    () =>
+      peer.remoteDescription !== undefined &&
+      fixture.transports.length >= 2 &&
+      fixture.transports[1].sent.length >= 1
+  );
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  peer.channel.openNow();
+  peer.channel.emitRustDeskMessage(
+    Message.encode(signedPeerMessage(fixture, fingerprint)).finish()
+  );
+  await starting;
+}
+
+test('empty WebRTC answer preserves the existing WSS handshake', async () => {
+  const peer = new FakePeerConnection();
+  const fixture = await createFixture(undefined, () =>
+    WebRtcOfferer.create({ peerConnection: peer as unknown as RTCPeerConnection })
+  );
+  const connected = await connect(fixture, {
+    kind: 'desktop',
+    password: '',
+    loginMethod: '',
+  });
+  const punch = RendezvousMessage.decode(fixture.transports[0].sent[0]);
+  expect(punch.punch_hole_request?.force_relay).toBe(true);
+  expect(punch.punch_hole_request?.webrtc_sdp_offer).toContain('webrtc://');
+  expect(connected.relay.url).toBe('wss://rd.example.com/ws/relay');
+  expect(
+    fixture.events.find((event) => event.name === 'connection_ready')
+  ).toMatchObject({ direct: 'false', stream_type: 'WebSocket' });
+  expect(peer.closeCount).toBe(1);
+});
+
+test('explicit forceRelay sends no offer and creates no peer connection', async () => {
+  const factory = jest.fn();
+  const fixture = await createFixture(undefined, factory);
+  await connect(fixture, {
+    kind: 'desktop',
+    password: '',
+    loginMethod: '',
+    forceRelay: true,
+  });
+  const punch = RendezvousMessage.decode(fixture.transports[0].sent[0]);
+  expect(punch.punch_hole_request?.webrtc_sdp_offer).toBe('');
+  expect(factory).not.toHaveBeenCalled();
+});
+
+test('direct WebRTC reports its pair and sends subsequent login messages without secretbox', async () => {
+  const peer = new FakePeerConnection();
+  const fixture = await createFixture(undefined, () =>
+    WebRtcOfferer.create({ peerConnection: peer as unknown as RTCPeerConnection })
+  );
+  await startDirect(fixture, peer);
+  expect(
+    fixture.events.find((event) => event.name === 'connection_ready')
+  ).toMatchObject({ secure: 'true', direct: 'true', stream_type: 'WebRTC' });
+  expect(fixture.transports[1].closed).toBe(true);
+  expect(peer.channel.sent).toHaveLength(1);
+  const publicKeyFrame = peer.channel.sent[0];
+  const publicKey = Message.decode(publicKeyFrame.slice(1));
+  expect(publicKey.public_key?.kx_version).toBe(0);
+  peer.channel.emitRustDeskMessage(
+    Message.encode(Message.fromPartial({ hash: { salt: 'salt', challenge: 'challenge' } })).finish()
+  );
+  await waitUntil(() => peer.channel.sent.length >= 2);
+  const login = Message.decode(peer.channel.sent[1].slice(1));
+  expect(login.login_request).toBeTruthy();
+});
+
+test('candidates before the answer are filtered by session key and capped at 64', async () => {
+  const peer = new FakePeerConnection();
+  let offerer: WebRtcOfferer | undefined;
+  const fixture = await createFixture(undefined, async (onLocalCandidate) => {
+    offerer = await WebRtcOfferer.create({
+      peerConnection: peer as unknown as RTCPeerConnection,
+      onLocalCandidate,
+    });
+    return offerer;
+  });
+  fixture.relayResponse.relay_response!.webrtc_sdp_answer = testAnswerEndpoint();
+  const starting = fixture.session.start({
+    peerId,
+    kind: 'desktop',
+    password: '',
+    loginMethod: '',
+  });
+  await waitUntil(
+    () =>
+      fixture.transports.length === 1 &&
+      fixture.transports[0].sent.length === 1 &&
+      offerer !== undefined
+  );
+  const idTransport = fixture.transports[0];
+  idTransport.emit(
+    RendezvousMessage.encode(
+      RendezvousMessage.fromPartial({
+        ice_candidate: { id: peerId, session_key: 'wrong-key', candidate: 'not-json' },
+      })
+    ).finish()
+  );
+  for (let i = 0; i < 65; i++) {
+    idTransport.emit(
+      RendezvousMessage.encode(
+        RendezvousMessage.fromPartial({
+          ice_candidate: {
+            id: peerId,
+            session_key: offerer!.sessionKey,
+            candidate: JSON.stringify({
+              candidate: `candidate:${i}`,
+              sdpMid: '0',
+              sdpMLineIndex: 0,
+            }),
+          },
+        })
+      ).finish()
+    );
+  }
+  idTransport.emit(RendezvousMessage.encode(fixture.relayResponse).finish());
+  await waitUntil(() => peer.candidates.length === 64);
+  expect(peer.candidates[0].candidate).toBe('candidate:1');
+  expect(peer.candidates[63].candidate).toBe('candidate:64');
+  const stale = expect(starting).rejects.toThrow('stale session');
+  fixture.session.close();
+  await stale;
+});
+
+test.each([
+  ['desktop', ConnType.DEFAULT_CONN],
+  ['file', ConnType.FILE_TRANSFER],
+  ['terminal', ConnType.TERMINAL],
+] as const)('%s sessions carry their connection type over WebRTC', async (kind, expected) => {
+  const peer = new FakePeerConnection();
+  const fixture = await createFixture(undefined, () =>
+    WebRtcOfferer.create({ peerConnection: peer as unknown as RTCPeerConnection })
+  );
+  await startDirect(fixture, peer, kind);
+  const punch = RendezvousMessage.decode(fixture.transports[0].sent[0]);
+  expect(punch.punch_hole_request?.conn_type).toBe(expected);
+  expect(punch.punch_hole_request?.webrtc_sdp_offer).toContain('webrtc://');
+});
+
+test('fingerprint failure starts one fresh relay-only rendezvous', async () => {
+  const peer = new FakePeerConnection();
+  const fixture = await createFixture(undefined, () =>
+    WebRtcOfferer.create({ peerConnection: peer as unknown as RTCPeerConnection })
+  );
+  fixture.relayResponse.relay_response!.webrtc_sdp_answer = testAnswerEndpoint();
+  setFakeStats(peer, 'host');
+  const starting = fixture.session.start({
+    peerId,
+    kind: 'desktop',
+    password: '',
+    loginMethod: '',
+  });
+  await waitUntil(
+    () => fixture.transports.length === 1 && fixture.transports[0].sent.length === 1
+  );
+  fixture.transports[0].emit(RendezvousMessage.encode(fixture.relayResponse).finish());
+  await waitUntil(
+    () =>
+      peer.remoteDescription !== undefined &&
+      fixture.transports.length >= 2 &&
+      fixture.transports[1].sent.length >= 1
+  );
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  peer.channel.openNow();
+  const wrong =
+    'sha-256 AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA';
+  peer.channel.emitRustDeskMessage(
+    Message.encode(signedPeerMessage(fixture, wrong)).finish()
+  );
+  await waitUntil(
+    () => fixture.transports.length >= 3 && fixture.transports[2].sent.length >= 1
+  );
+  const retryPunch = RendezvousMessage.decode(fixture.transports[2].sent[0]);
+  expect(retryPunch.punch_hole_request?.webrtc_sdp_offer).toBe('');
+  fixture.transports[2].emit(
+    RendezvousMessage.encode(
+      RendezvousMessage.fromPartial({
+        relay_response: {
+          ...fixture.relayResponse.relay_response!,
+          uuid: 'fresh-relay-uuid',
+          webrtc_sdp_answer: '',
+        },
+      })
+    ).finish()
+  );
+  await waitUntil(
+    () => fixture.transports.length >= 4 && fixture.transports[3].sent.length >= 1
+  );
+  const relay = fixture.transports[3];
+  relay.emit(Message.encode(fixture.signedId).finish());
+  await starting;
+  expect(
+    fixture.events.filter((event) => event.name === 'connection_ready')
+  ).toHaveLength(1);
+  expect(
+    fixture.events.find((event) => event.name === 'connection_ready')
+  ).toMatchObject({ direct: 'false', stream_type: 'WebSocket' });
+});
+
+test('TURN WebRTC does not displace a ready WSS transport', async () => {
+  const peer = new FakePeerConnection();
+  const fixture = await createFixture(undefined, () =>
+    WebRtcOfferer.create({ peerConnection: peer as unknown as RTCPeerConnection })
+  );
+  fixture.relayResponse.relay_response!.webrtc_sdp_answer = testAnswerEndpoint();
+  setFakeStats(peer, 'relay');
+  const starting = fixture.session.start({
+    peerId,
+    kind: 'desktop',
+    password: '',
+    loginMethod: '',
+  });
+  await waitUntil(
+    () => fixture.transports.length === 1 && fixture.transports[0].sent.length === 1
+  );
+  fixture.transports[0].emit(RendezvousMessage.encode(fixture.relayResponse).finish());
+  await waitUntil(
+    () =>
+      peer.remoteDescription !== undefined &&
+      fixture.transports.length >= 2 &&
+      fixture.transports[1].sent.length >= 1
+  );
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  fixture.transports[1].emit(Message.encode(fixture.signedId).finish());
+  peer.channel.openNow();
+  await starting;
+  expect(
+    fixture.events.find((event) => event.name === 'connection_ready')
+  ).toMatchObject({ direct: 'false', stream_type: 'WebSocket' });
+  expect(peer.closeCount).toBe(1);
+});
+
+test('TURN WebRTC is reported as relayed when WSS is unavailable', async () => {
+  const peer = new FakePeerConnection();
+  const fixture = await createFixture(undefined, () =>
+    WebRtcOfferer.create({ peerConnection: peer as unknown as RTCPeerConnection })
+  );
+  fixture.relayResponse.relay_response!.webrtc_sdp_answer = testAnswerEndpoint();
+  setFakeStats(peer, 'relay');
+  const starting = fixture.session.start({
+    peerId,
+    kind: 'desktop',
+    password: '',
+    loginMethod: '',
+  });
+  await waitUntil(
+    () => fixture.transports.length === 1 && fixture.transports[0].sent.length === 1
+  );
+  fixture.transports[0].emit(RendezvousMessage.encode(fixture.relayResponse).finish());
+  await waitUntil(
+    () =>
+      peer.remoteDescription !== undefined &&
+      fixture.transports.length >= 2 &&
+      fixture.transports[1].sent.length >= 1
+  );
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  fixture.transports[1].onClose?.();
+  peer.channel.openNow();
+  peer.channel.emitRustDeskMessage(
+    Message.encode(signedPeerMessage(fixture, ANSWER_FINGERPRINT)).finish()
+  );
+  await starting;
+  expect(
+    fixture.events.find((event) => event.name === 'connection_ready')
+  ).toMatchObject({ direct: 'false', stream_type: 'WebRTC' });
+  expect(
+    fixture.events.filter((event) => event.name === 'msgbox' && event.type === 'error')
+  ).toHaveLength(0);
 });
