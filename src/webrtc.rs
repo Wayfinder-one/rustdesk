@@ -632,7 +632,16 @@ impl WebRTCStream {
         // Create a SettingEngine and enable Detach
         let mut s = SettingEngine::default();
         s.detach_data_channels();
-        s.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
+        // Chrome/Edge hide host candidates behind mDNS (`.local`) names, and the pinned
+        // webrtc-ice `Disabled` mode drops remote mDNS candidates outright. The answerer
+        // must resolve them to interoperate with browsers; `QueryOnly` accepts remote mDNS
+        // candidates while still publishing numeric local IPs. The offerer keeps `Disabled`
+        // so controller behavior is unchanged.
+        s.set_ice_multicast_dns_mode(if start_local_offer {
+            MulticastDnsMode::Disabled
+        } else {
+            MulticastDnsMode::QueryOnly
+        });
         // Answerer only: `remote_endpoint` is empty when this side is the offerer. The
         // desktop controller keeps the crate default so it stays an unchanged comparison
         // point while the persistence experiment runs on the controlled side.
