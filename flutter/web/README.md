@@ -43,8 +43,22 @@ Desktop Chrome / Edge
                             existing RustDesk peer
 ```
 
-All web sessions are relayed through hbbr; the browser never performs direct TCP/UDP connects,
-LAN discovery, NAT hole punching or WebRTC data channels.
+### WebRTC direct transport and WSS fallback
+
+The browser offers an ordered, reliable `bootstrap` WebRTC data channel through `/ws/id` and keeps
+that socket open for trickle ICE. On supported hbbs and controlled peers, a host/srflx candidate
+pair can carry the session directly without hbbr. The existing `/ws/relay` connection remains the
+fallback for peers without a WebRTC answer, ICE/DTLS failure, blocked UDP, or explicit force-relay.
+The browser uses an empty `iceServers` list in this release, so direct connections target same-host
+and LAN deployments; arbitrary public NAT traversal is not promised. The controlled peer keeps its
+own native `ice-servers` behavior, which may include STUN/TURN traffic.
+
+`Transport=WebRTC` with a direct candidate pair is shown as direct. A selected TURN candidate is
+still relayed and is never reported as P2P. WSS fallback remains `Transport=WebSocket`. SDP and ICE
+data contain network addresses and temporary credentials and are not logged or persisted.
+
+The browser still never performs native TCP/UDP connects, LAN discovery or classic NAT hole
+punching; WebRTC DataChannel is the only direct path.
 
 ## Requirements
 
@@ -318,8 +332,10 @@ and show the offline/yellow dot.
 2. Configure the ID server host and server public key as described above (first run shows the
    setup/home page; the settings dialog is under **Settings → Network → ID/Relay Server**).
 3. Enter the controlled RustDesk peer's **ID** and **password**, then connect. The client connects
-   to hbbs over `/ws/id`, requests a relay, connects to hbbr over `/ws/relay`, verifies the peer
-   identity/server key, and performs the normal RustDesk authentication.
+   to hbbs over `/ws/id`, offers a WebRTC data channel, and races it against the `/ws/relay` path
+   through hbbr. A direct WebRTC pair wins when one forms; otherwise the session continues over the
+   WSS relay. Either way the client verifies the peer identity/server key and performs the normal
+   RustDesk authentication.
 4. Wrong password, offline ID, timeouts, relay rejection, unsupported codec and permission errors
    are surfaced as errors or dialogs. If the peer asks for 2FA/OTP, system login or manual
    approval, the existing Flutter dialogs handle that flow.
@@ -397,10 +413,12 @@ and show the offline/yellow dot.
   for the RustDesk handshake. The server public key (`key`) is pinned, the signed peer identity and
   public key are verified during the handshake, and a key mismatch or TLS/certificate error
   terminates the connection. There is no fallback to plaintext or insecure certificate handling.
-- The client only connects through the configured WSS endpoints (`/ws/id` and `/ws/relay` by
-  default, or the explicit `websocket-id-url` / `websocket-relay-url` overrides). `ws://` URLs are
-  rejected; only relay connections through the configured hbbr are used. Public RustDesk servers,
-  direct IP/LAN connections and WebRTC are not used.
+- Signaling only ever uses the configured WSS endpoints (`/ws/id` and `/ws/relay` by default, or
+  the explicit `websocket-id-url` / `websocket-relay-url` overrides). `ws://` URLs are rejected.
+  Public RustDesk servers and direct IP/LAN connections are not used. When a WebRTC data channel is
+  selected, session traffic flows directly between browser and peer over ICE/DTLS/SCTP; the SDP,
+  DTLS fingerprint and ICE credentials involved are verified against the signed peer identity
+  before any login data is sent, and they are never logged or persisted.
 - `localStorage` holds only non-sensitive settings: server host, server public key, non-sensitive
   UI/session preferences and recent peer IDs. Do not put passwords, private keys or other secrets
   in repository files, docs, screenshots or logs.
@@ -421,8 +439,10 @@ VP9/VP8 decoding and the File System Access API.
   an explicit error.
 - Showing multiple remote displays simultaneously, or multiple terminals in one page/local
   terminal tabs; only one remote display at a time and one terminal per browser tab.
-- Address book/account management, public API administration, public RustDesk servers, direct
-  IP/LAN connections, WebRTC data channels, and incoming/host mode.
+- Address book/account management, public API administration, public RustDesk servers, native
+  TCP/UDP hole punching, direct IP/LAN connections, and incoming/host mode. WebRTC DataChannel
+  direct connections are supported (see above), but only for same-host/LAN targets with an empty
+  browser `iceServers` list; public-NAT P2P is not promised.
 - Resuming file transfers after page reload or browser restart; interrupted jobs are marked
   interrupted. A page refresh also ends active sessions; one session per tab.
 - Text clipboard only, including text entries in the peer's `multi_clipboards` message (rich text,
@@ -465,7 +485,9 @@ flutter test
   clipboard permission branches, display switching/coordinate isolation, file transfer path
   validation/overwrite confirmation/cancel/chunked writes, language/translation tables,
   multi-clipboard text handling, view-only option encoding, terminal capability gating,
-  terminal UTF-8/resize/close and one-time `postMessage` origin/source/nonce checks.
+  terminal UTF-8/resize/close and one-time `postMessage` origin/source/nonce checks, plus the
+  WebRTC endpoint codec, data-channel fragmentation/backpressure, candidate caching, transport
+  selection, DTLS fingerprint binding and relay-only retry.
 - **`npm run typecheck`** runs `tsc --noEmit`; **`npm run build`** regenerates protos, typechecks
   and runs the Vite production bundle.
 - **Flutter tests:** the repository's full `flutter analyze` / `flutter test` suites import the
@@ -502,6 +524,13 @@ results. The browser E2E gate is separate from the automated tests above.
   connected during terminal use; UTF-8 input/output, resize and copy/paste; closing the terminal
   tab does not affect the desktop; popup blocked guidance works; messages from a wrong origin,
   wrong window or replayed nonce are ignored; peer without terminal support gives a clear error.
+- **WebRTC direct transport:** same-host Chrome and LAN Chrome/Edge against a WebRTC-capable
+  controlled peer establish a direct pair (quality monitor shows direct + `Transport=WebRTC`);
+  video, input and clipboard keep working over it. A peer without a WebRTC answer, blocked UDP or
+  explicit force-relay falls back to the WSS relay within the timeout bounds with a single
+  connection state. A TURN-selected pair is reported as relayed, never as P2P. A fingerprint or
+  identity mismatch sends no login data and retries once with a fresh relay-only rendezvous.
+  Closing the session leaves no PeerConnection, DataChannel or timer behind.
 - **Compatibility:** current stable RustDesk controlled peer passes all first-release features;
   official 1.2.3 controlled peer passes basic VP9 video and mouse/keyboard, with features absent
   in that version disabled or reported explicitly.
