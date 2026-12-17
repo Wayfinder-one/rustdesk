@@ -262,7 +262,10 @@ export class WebRuntime {
       this.closeSession();
       return '';
     }
-    if (name === 'query_onlines') return '';
+    if (name === 'query_onlines') {
+      this.queryOnlines(value);
+      return '';
+    }
     // Native cursor updates are cosmetic on the Web; accept them so cursor
     // changes/resets do not surface as uncaught bridge errors.
     if (name === 'cursor') return '';
@@ -352,6 +355,70 @@ export class WebRuntime {
 
   private favoritePeers(): ReturnType<ConfigStore['peers']['peersForIds']> {
     return this.store.peers.peersForIds(this.parseFavoriteIds(this.store.rawGet('fav')));
+  }
+
+  private queryOnlines(value: unknown): void {
+    const parsed = parseJson(value);
+    if (!Array.isArray(parsed)) return;
+    const ids = [
+      ...new Set(
+        parsed
+          .map((id) => String(id ?? '').trim())
+          .filter((id) => /^[0-9A-Za-z_-]{1,64}$/.test(id))
+      ),
+    ];
+    if (ids.length === 0) return;
+    const fetchFn = (globalThis as any).fetch;
+    if (typeof fetchFn !== 'function') return;
+    for (let offset = 0; offset < ids.length; offset += 200) {
+      void this.fetchOnlineBatch(fetchFn, ids.slice(offset, offset + 200));
+    }
+  }
+
+  private async fetchOnlineBatch(fetchFn: any, ids: string[]): Promise<void> {
+    const controller =
+      typeof (globalThis as any).AbortController === 'function'
+        ? new (globalThis as any).AbortController()
+        : undefined;
+    const timer =
+      controller && typeof setTimeout === 'function'
+        ? setTimeout(() => controller.abort(), 5000)
+        : undefined;
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    try {
+      const query = `/api/online?ids=${encodeURIComponent(ids.join(','))}`;
+      const response = await fetchFn(
+        query,
+        controller
+          ? { signal: controller.signal, cache: 'no-store' }
+          : { cache: 'no-store' }
+      );
+      if (!response || !response.ok) return;
+      const data = await response.json();
+      const requested = new Set(ids);
+      const onlines = Array.isArray(data?.onlines)
+        ? data.onlines.filter(
+            (id: unknown): id is string =>
+              typeof id === 'string' && requested.has(id)
+          )
+        : [];
+      const offlines = Array.isArray(data?.offlines)
+        ? data.offlines.filter(
+            (id: unknown): id is string =>
+              typeof id === 'string' && requested.has(id)
+          )
+        : [];
+      if (onlines.length === 0 && offlines.length === 0) return;
+      this.emitRegisteredEvent({
+        name: 'callback_query_onlines',
+        onlines: onlines.join(','),
+        offlines: offlines.join(','),
+      });
+    } catch (_) {
+      // Online state is best-effort; a missing bridge must not affect sessions.
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 
   private emitRegisteredEvent(event: Record<string, unknown>): void {

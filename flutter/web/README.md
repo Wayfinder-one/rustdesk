@@ -285,6 +285,31 @@ Notes:
   connection; the client never downgrades to plaintext `ws://` and never offers an insecure TLS
   fallback. Mixed-content pages (HTTP page connecting to WSS) must not be used.
 
+### Peer online status bridge
+
+Recent and favorite peer cards show the green online dot only when the page can query hbbs's
+online state. That query uses the native framed-protobuf TCP endpoint on the online port
+(hbbs rendezvous port minus one, normally `21115`); a browser cannot connect to it directly.
+Deploy the small loopback HTTP bridge so the Web runtime can request the same states with a
+same-origin `GET /api/online?ids=<comma-separated IDs>`:
+
+```bash
+sudo install -D -m 0755 deploy/rustdesk-web/online-bridge.py \
+  /opt/rustdesk-web-online-bridge/online_bridge.py
+sudo install -m 0644 deploy/rustdesk-web/rustdesk-web-online-bridge.service \
+  /etc/systemd/system/rustdesk-web-online-bridge.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now rustdesk-web-online-bridge
+```
+
+Add the HTTPS `location = /api/online` block from
+`deploy/rustdesk-web/nginx-online-location.conf` to the HTTP server and reload Nginx. The bridge
+listens on `127.0.0.1:21120` and auto-detects a non-loopback local address for hbbs (hbbs reserves
+loopback online-port connections for admin text commands). Verify with
+`curl 'https://<host>/api/online?ids=<online peer id>'`, which returns
+`{"onlines":[...],"offlines":[...]}`. Without this endpoint the cards keep their previous status
+and show the offline/yellow dot.
+
 ## Usage
 
 ### Connect to a peer

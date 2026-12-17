@@ -241,3 +241,50 @@ test('peer lists are loaded from local storage and removal updates them', async 
     else (globalThis as any).onRegisteredEvent = previous;
   }
 });
+
+
+test('query_onlines fetches peer states and emits the registered callback', async () => {
+  const runtime = new WebRuntime(makeStore(), () => new FakeSession());
+  const events: any[] = [];
+  const calls: any[] = [];
+  const previousFetch = (globalThis as any).fetch;
+  const previousCallback = (globalThis as any).onRegisteredEvent;
+  (globalThis as any).fetch = jest.fn(async (url: string, init?: any) => {
+    calls.push({ url, init });
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return { onlines: ['111'], offlines: ['222'] };
+      },
+    };
+  });
+  (globalThis as any).onRegisteredEvent = (message: string) => {
+    events.push(JSON.parse(message));
+  };
+  try {
+    expect(runtime.set('query_onlines', JSON.stringify(['111', '222', '111']))).toBe('');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe('/api/online?ids=111%2C222');
+    expect(calls[0].init).toMatchObject({ cache: 'no-store' });
+    expect(events).toContainEqual({
+      name: 'callback_query_onlines',
+      onlines: '111',
+      offlines: '222',
+    });
+
+    // A failing bridge leaves the current indicators unchanged.
+    (globalThis as any).fetch = jest.fn(async () => {
+      throw new Error('bridge unavailable');
+    });
+    runtime.set('query_onlines', JSON.stringify(['111']));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(events).toHaveLength(1);
+  } finally {
+    if (previousFetch === undefined) delete (globalThis as any).fetch;
+    else (globalThis as any).fetch = previousFetch;
+    if (previousCallback === undefined) delete (globalThis as any).onRegisteredEvent;
+    else (globalThis as any).onRegisteredEvent = previousCallback;
+  }
+});

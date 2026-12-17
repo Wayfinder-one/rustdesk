@@ -1,0 +1,23 @@
+[Unit]
+Description=RustDesk Web peer online status bridge
+After=network-online.target hbbs.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/rustdesk-web-online-bridge/online_bridge.py --listen 127.0.0.1 --port 21120 --upstream-host auto --upstream-port 21115
+Restart=on-failure
+RestartSec=2
+DynamicUser=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target
