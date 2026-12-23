@@ -13,7 +13,7 @@ jobs:
 
   build:
     needs: bridge
-    runs-on: macos-15
+    runs-on: macos-15-intel
     env:
       RUST_VERSION: "1.75"
       VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
